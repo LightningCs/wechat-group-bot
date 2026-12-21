@@ -75,12 +75,14 @@ src/wechat_group_bot/
 class WeChatAdapter(Protocol):
     def list_groups(self) -> list[GroupInfo]: ...
     def messages_after(self, group_id: str, after_sort_seq: int, limit: int) -> list[NewMessage]: ...
+    def recent_messages(self, group_id: str, limit: int) -> list[NewMessage]: ...
     def send_text(self, group_id: str, text: str) -> SendResult: ...
 ```
 
 - `NewMessage` 字段：`group_id`、`sort_seq`（消息在该会话内的顺序号，单调递增）、`sender_id`、`sender_name`、`is_self`、`is_system`、`text`、`msg_time`。
 - `SendResult` 字段：`ok`、`error`（失败原因）。
 - `GroupInfo` 字段：`group_id`、`name`，供 `groups list` 命令使用。
+- `messages_after` 返回游标之后的消息（升序），用于轮询；`recent_messages` 返回最近若干条消息（升序），用于组装问答上下文。
 - 第一版采用**轮询**实现：定时读取游标之后的消息，由核心模块更新游标。不使用库自带的监听器，以便用假实现做单元测试；轮询延迟不满足需要时再替换实现，接口不变。
 - 接入层只使用只读数据库接口读消息，不调用会操作微信界面的读取方法。
 - 实现时先验证 `sort_seq` 在同一会话内跨消息分片唯一且递增；若不满足，由接入层生成会话内递增的顺序号作为 `sort_seq`。

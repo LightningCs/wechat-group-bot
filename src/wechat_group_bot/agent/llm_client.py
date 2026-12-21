@@ -7,7 +7,10 @@ class LLMClient:
         from openai import OpenAI  # 延迟导入：单元测试不依赖真实客户端
 
         self._model = model
-        self._client = OpenAI(base_url=base_url, api_key=api_key or "not-needed", timeout=timeout_seconds)
+        # SDK 默认在连接失败时重试 2 次并带指数退避：网关宕机时一次模型调用可能卡住几分钟，
+        # 期间主循环的轮询完全停摆。只保留 1 次重试：偶发抖动仍能自愈，持续故障则尽快交给调用方按失败处理
+        self._client = OpenAI(base_url=base_url, api_key=api_key or "not-needed", timeout=timeout_seconds,
+                              max_retries=1)
 
     def chat(self, system_prompt: str, messages: list[dict]) -> str:
         response = self._client.chat.completions.create(

@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -60,6 +61,19 @@ def test_llm_failure_and_send_failure_are_recorded(env):
     env.adapter.send_should_fail = True
     assert env.service.answer(msg("@小助手 再问", seq=3), "再问", [], now=TEST_NOW) == SEND_FAILED
     assert env.db.count_answered_qa_since(0) == 0
+
+
+def test_send_exception_is_recorded_as_send_failed(env, caplog):
+    # 发送时抛出异常（如接入层操作微信窗口失败）不能让异常冒到主循环：
+    # 要记为 send_failed 并留下 qa_log 记录，游标照常推进，同一条消息不会被反复重发
+    def raise_window_error(group_id, text):
+        raise RuntimeError("窗口未找到")
+
+    env.adapter.send_text = raise_window_error
+    with caplog.at_level(logging.ERROR, logger="wechat_group_bot.qa"):
+        assert env.service.answer(msg("@小助手 你好"), "你好", [], now=TEST_NOW) == SEND_FAILED
+    assert "[qa] send_failed group_id=1@chatroom" in caplog.text and "窗口未找到" in caplog.text
+    assert [row["status"] for row in env.db._conn.execute("SELECT status FROM qa_log")] == ["send_failed"]
 
 
 def test_long_reply_is_split_into_segments(env):

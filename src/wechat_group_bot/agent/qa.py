@@ -108,7 +108,14 @@ class AnswerService:
             log.info("[qa] skipped_quiet_before_send group_id=%s", group_id)
             return "quiet"
         for segment in split_text(text, SEGMENT_CHARS):
-            result = self._adapter.send_text(group_id, segment)
+            try:
+                result = self._adapter.send_text(group_id, segment)
+            except Exception as exc:
+                # 发送本身抛出异常（如接入层操作微信窗口失败）也要留下 qa_log 记录：
+                # 主循环据此按 send_failed 推进游标，同一条消息不会被反复重发
+                log.exception("[qa] send_failed group_id=%s error=%s: %s",
+                              group_id, type(exc).__name__, exc)
+                return "send_failed"
             if not result.ok:
                 log.error("[qa] send_failed group_id=%s error=%s", group_id, result.error)
                 return "send_failed"

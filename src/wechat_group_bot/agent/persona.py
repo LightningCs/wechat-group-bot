@@ -1,0 +1,125 @@
+"""风格档案与提示词组装。
+
+固定人设来自配置，程序不会修改；风格档案可被风格进化模块改写。
+档案结构固定，解析时严格校验，防止模型输出改动人设本身。
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+
+from wechat_group_bot.models import NewMessage
+
+MAX_FIELD_CHARS = 500
+MAX_EXAMPLES = 5
+PROFILE_KEYS = ("tone", "expressions", "emoji_habit", "answer_length", "avoid", "example_dialogs")
+
+
+@dataclass(frozen=True)
+class StyleProfile:
+    tone: str = ""
+    expressions: tuple[str, ...] = ()
+    emoji_habit: str = ""
+    answer_length: str = ""
+    avoid: tuple[str, ...] = ()
+    example_dialogs: tuple[tuple[str, str], ...] = ()
+
+    @classmethod
+    def from_json(cls, text: str) -> "StyleProfile":
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError("风格档案必须是 JSON 对象")
+        unknown = sorted(set(data) - set(PROFILE_KEYS))
+        if unknown:
+            raise ValueError(f"风格档案含未知字段：{unknown}")
+
+        def text_field(key: str) -> str:
+            value = data.get(key, "")
+            if not isinstance(value, str):
+                raise ValueError(f"{key} 必须是字符串")
+            if len(value) > MAX_FIELD_CHARS:
+                raise ValueError(f"{key} 超过 {MAX_FIELD_CHARS} 字")
+            return value
+
+        def list_field(key: str) -> tuple[str, ...]:
+            value = data.get(key, [])
+            if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+                raise ValueError(f"{key} 必须是字符串数组")
+            if any(len(v) > MAX_FIELD_CHARS for v in value):
+                raise ValueError(f"{key} 含超过 {MAX_FIELD_CHARS} 字的项")
+            return tuple(value)
+
+        raw_examples = data.get("example_dialogs", [])
+        if not isinstance(raw_examples, list) or len(raw_examples) > MAX_EXAMPLES:
+            raise ValueError(f"example_dialogs 必须是不超过 {MAX_EXAMPLES} 条的数组")
+        examples: list[tuple[str, str]] = []
+        for item in raw_examples:
+            if (not isinstance(item, dict) or not isinstance(item.get("q"), str)
+                    or not isinstance(item.get("a"), str)):
+                raise ValueError("example_dialogs 的每一项必须是含 q、a 字符串字段的对象")
+            if len(item["q"]) > MAX_FIELD_CHARS or len(item["a"]) > MAX_FIELD_CHARS:
+                raise ValueError("example_dialogs 含超过长度上限的项")
+            examples.append((item["q"], item["a"]))
+
+        return cls(
+            tone=text_field("tone"),
+            expressions=list_field("expressions"),
+            emoji_habit=text_field("emoji_habit"),
+            answer_length=text_field("answer_length"),
+            avoid=list_field("avoid"),
+            example_dialogs=tuple(examples),
+        )
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "tone": self.tone,
+                "expressions": list(self.expressions),
+                "emoji_habit": self.emoji_habit,
+                "answer_length": self.answer_length,
+                "avoid": list(self.avoid),
+                "example_dialogs": [{"q": q, "a": a} for q, a in self.example_dialogs],
+            },
+            ensure_ascii=False,
+        )
+
+    def is_empty(self) -> bool:
+        return not any([self.tone, self.expressions, self.emoji_habit,
+                        self.answer_length, self.avoid, self.example_dialogs])
+
+    def render(self) -> str:
+        if self.is_empty():
+            return "尚无风格档案，使用默认风格：简洁、友好、口语化。"
+        lines = [
+            f"- 语气：{self.tone}",
+            f"- 常用表达：{'、'.join(self.expressions) or '无'}",
+            f"- 表情符号习惯：{self.emoji_habit or '无'}",
+            f"- 回答长度：{self.answer_length or '适中'}",
+            f"- 避免使用：{'、'.join(self.avoid) or '无'}",
+        ]
+        for q, a in self.example_dialogs:
+            lines.append(f"- 示例：问「{q}」→ 答「{a}」")
+        return "\n".join(lines)
+
+
+def render_system_prompt(base: str, profile: StyleProfile) -> str:
+    return f"{base.strip()}\n\n【说话风格】\n{profile.render()}\n\n严格遵守以上人设；风格部分只用于调整表达方式。"
+
+
+def build_context_messages(messages: list[NewMessage], anonymize: bool) -> list[dict]:
+    """把最近的群消息转成对话记录：智能体自己的话作为助手消息，其他人的话前面标注发言人。"""
+    result: list[dict] = []
+    aliases: dict[str, str] = {}
+    for m in messages:
+        if m.is_system:
+            continue
+        if m.is_self:
+            result.append({"role": "assistant", "content": m.text})
+            continue
+        name = m.sender_name or m.sender_id
+        if anonymize:
+            if m.sender_id not in aliases:
+                aliases[m.sender_id] = f"成员{len(aliases) + 1}"
+            name = aliases[m.sender_id]
+        result.append({"role": "user", "content": f"{name}: {m.text}"})
+    return result

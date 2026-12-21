@@ -1,0 +1,24 @@
+"""微信接入层接口。
+
+核心逻辑只依赖这个协议：单元测试用假实现，真实环境用 wechatauto-replica 的封装；
+以后迁移运行环境时也只需要提供一个新的实现。
+"""
+from __future__ import annotations
+
+from typing import Protocol
+
+from wechat_group_bot.models import GroupInfo, NewMessage, SendResult
+
+
+class WeChatAdapter(Protocol):
+    def list_groups(self) -> list[GroupInfo]: ...
+
+    def messages_after(self, group_id: str, after_sort_seq: int, limit: int) -> list[NewMessage]:
+        """返回 sort_seq 大于 after_sort_seq 的消息，按 sort_seq 升序，最多 limit 条。"""
+        ...
+
+    def recent_messages(self, group_id: str, limit: int) -> list[NewMessage]:
+        """返回最近 limit 条消息，按 sort_seq 升序（旧在前），用于组装问答上下文。"""
+        ...
+
+    def send_text(self, group_id: str, text: str) -> SendResult: ...

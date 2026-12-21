@@ -1,0 +1,241 @@
+# 微信群智能体（wechat-group-bot）设计文档
+
+- 日期：2026-12-21
+- 状态：已与需求方确认总体方案，待评审
+- 运行环境：Windows 10/11，Python 3.12，微信 4.x Windows 客户端（已登录）
+
+## 1. 背景与目标
+
+需求方有一个闲置的微信账号，希望让它作为「智能体」加入若干微信群，提供两类能力：
+
+1. **被 @ 问答**：群成员 @ 它（或使用指定前缀）提问时，由大模型生成回答并发回群里。
+2. **关键词监控与回复**：群消息命中预先配置的关键词或正则规则时，在群里回复。
+
+此外，智能体先带一个固定人设，随后**自动调整说话风格**：既从自己的问答记录中复盘，也观察群成员平时的说话方式。
+
+## 2. 需求摘要
+
+| 需求 | 结论 |
+|---|---|
+| 职责 | 被 @ 问答 + 关键词监控回复 |
+| 关键词命中后的动作 | 在群里回复 |
+| 大模型 | 本机 magpie 网关（`http://127.0.0.1:3425/v1`，OpenAI 兼容接口） |
+| 运行环境 | 先在 Windows 跑通；结构上为以后迁移预留 |
+| 问答范围 | 固定人设 + 可自动进化的说话风格 |
+| 风格进化依据 | 自己的问答记录 + 群成员的日常聊天 |
+| 总体方案 | 单进程常驻 Python 服务（方案 A） |
+
+## 3. 非目标（第一版不做）
+
+- 图片、文件、语音、视频等非文本消息的理解与发送
+- 私聊问答
+- 多个微信账号同时服务
+- 网页管理界面、Windows 服务、开机自启
+- 群成员变动欢迎等其他自动化动作
+
+## 4. 运行环境与依赖
+
+- 闲置账号需在本机微信客户端登录，并保持窗口在桌面上可见（发送消息依赖对微信窗口的操作）。
+- 依赖库：`wechatauto-replica`（微信数据库读取与消息发送）、`openai`（调用 OpenAI 兼容接口）、`pyyaml`（配置）、`pytest`（测试）。
+- 项目使用 uv 管理虚拟环境，目录位于 `D:\python_projects\wechat-group-bot`。
+
+## 5. 总体结构
+
+单个常驻进程，按职责分为以下模块，每个模块只通过明确的数据结构与其他模块交互。
+
+```
+src/wechat_group_bot/
+  __main__.py        # 命令行入口
+  config.py          # 配置加载与校验
+  runner.py          # 主循环：轮询 → 分发 → 执行
+  adapter/
+    base.py          # 微信接入层接口定义
+    wechatauto_replica.py  # 基于 wechatauto-replica 的实现
+    fake.py          # 测试用假实现
+  core/
+    cursor.py        # 每个群的消息游标（断点续读）
+    trigger.py       # @ 与前缀触发判断
+    keyword.py       # 关键词规则匹配与冷却
+    ratelimit.py     # 发送频率限制
+  agent/
+    llm_client.py    # magpie 网关客户端
+    persona.py       # 固定人设 + 风格档案的组装
+    qa.py            # 问答流程
+    evolve.py        # 风格进化
+  storage/
+    db.py            # SQLite 访问
+```
+
+### 5.1 微信接入层（adapter）
+
+接入层只暴露三类能力，核心逻辑不直接接触 `wechatauto-replica`：
+
+```python
+class WeChatAdapter(Protocol):
+    def self_identity(self) -> str: ...
+    def latest_messages(self, group_id: str, limit: int) -> list[NewMessage]: ...
+    def send_text(self, group_id: str, text: str) -> SendResult: ...
+```
+
+- `NewMessage` 字段：`group_id`、`sort_seq`（消息在该会话内的顺序号，单调递增）、`sender_id`、`sender_name`、`is_self`、`is_system`、`text`、`msg_time`。
+- `SendResult` 字段：`ok`、`error`（失败原因）。
+- 第一版采用**轮询**实现：定时读取每个群最近 N 条消息，由核心模块按游标筛出新消息。不使用库自带的监听器，以便用假实现做单元测试；轮询延迟不满足需要时再替换实现，接口不变。
+
+### 5.2 消息分发（runner + dispatcher）
+
+每轮轮询取出所有白名单群的新消息，按 `sort_seq` 顺序逐条判断：
+
+1. 丢弃：`is_self` 或 `is_system` 为真的消息。
+2. 命中 @ 或前缀触发 → 进入问答流程。
+3. 命中关键词规则 → 进入关键词回复流程。
+4. 其余消息 → 只写入「群聊样本」表，供风格进化使用。
+
+## 6. 配置（config.yaml）
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `bot.nickname` | 必填 | 智能体在群里显示的名称（@ 时使用的名字） |
+| `qa.prefixes` | `[]` | 除 @ 以外的触发前缀列表，例如 `["问 ", "/ai"]` |
+| `qa.mention_asker` | `true` | 回复时是否以 `@提问者 ` 开头 |
+| `qa.context_messages` | `10` | 回答时携带的最近群消息条数 |
+| `qa.anonymize_context` | `false` | 上下文中的成员昵称是否替换为编号 |
+| `qa.max_reply_chars` | `800` | 单次回答的最大字符数，超出截断 |
+| `groups` | 必填 | 白名单群 ID 列表（`xxxx@chatroom`） |
+| `keywords` | `[]` | 关键词规则列表，结构见第 10 节 |
+| `llm.base_url` | `http://127.0.0.1:3425/v1` | magpie 网关地址 |
+| `llm.model` | 必填 | 模型 ID |
+| `llm.timeout_seconds` | `60` | 单次调用超时 |
+| `evolve.time` | `03:00` | 每日风格进化时间 |
+| `evolve.min_new_qa` | `20` | 自上次进化以来累计新增问答达到该数量时触发一次进化 |
+| `evolve.chat_samples` | `200` | 每次进化使用的群聊样本条数 |
+| `evolve.qa_samples` | `50` | 每次进化使用的问答条数 |
+| `evolve.keep_versions` | `10` | 保留的历史风格版本数 |
+| `persona.system_prompt_base` | 必填 | 固定人设文本，程序不会自动修改 |
+| `limit.per_group_hourly` | `5` | 每个群每小时最多回复条数 |
+| `limit.per_group_per_minute` | `1` | 每个群每分钟最多回复条数 |
+| `limit.min_interval_seconds` | `[20, 60]` | 两次发送之间的随机间隔范围 |
+| `limit.quiet_hours` | `23:00-08:00` | 免打扰时段，不发送任何回复 |
+| `poll.interval_seconds` | `3` | 轮询间隔 |
+| `poll.batch_size` | `30` | 每次读取的最近消息条数 |
+| `storage.path` | `data/bot.db` | SQLite 文件路径 |
+| `log.path` | `logs/bot.log` | 日志文件路径 |
+
+## 7. 数据存储（SQLite）
+
+| 表 | 字段 | 用途 |
+|---|---|---|
+| `message_cursor` | `group_id`、`last_sort_seq`、`updated_at` | 每个群已处理到的位置 |
+| `qa_log` | `id`、`group_id`、`asker_name`、`question`、`answer`、`style_version`、`status`、`created_at` | 问答记录 |
+| `keyword_hit` | `id`、`group_id`、`rule_id`、`sort_seq`、`replied`、`created_at` | 关键词命中记录，用于冷却判断 |
+| `style_profile` | `version`、`profile_json`、`rationale`、`created_at` | 风格档案历史版本 |
+| `settings` | `key`、`value` | 当前生效的风格版本号等 |
+| `chat_sample` | `id`、`group_id`、`sender_alias`、`text`、`msg_time`、`created_at` | 群聊样本（昵称已替换为编号） |
+
+## 8. 消息接收与触发规则
+
+- 轮询读取每个白名单群最近 `poll.batch_size` 条消息，保留 `sort_seq` 大于该群游标的消息，处理后更新游标。
+- **@ 触发**：消息文本中包含 `@` + `bot.nickname`。
+- **前缀触发**：消息文本以 `qa.prefixes` 中任一前缀开头。
+- 触发后去掉 @ 部分或前缀得到问题文本；问题为空时不处理。
+- 程序重启后依据游标继续，不重复处理旧消息。首次启动时以当前最新消息作为起点，不处理历史消息。
+
+## 9. 问答流程与人设进化
+
+### 9.1 问答流程
+
+1. 限流检查（见第 11 节），未通过则记录并放弃本次回答。
+2. 组装提示词：
+   - 系统提示词 = `persona.system_prompt_base` + 当前生效的风格档案（渲染为文字）。
+   - 上下文 = 该群最近 `qa.context_messages` 条消息，智能体自己的消息作为助手消息，其余作为用户消息并在前面标注发言人昵称；开启 `qa.anonymize_context` 时昵称替换为编号。
+   - 最后一条用户消息为本次问题。
+3. 调用网关的 `/v1/chat/completions` 得到回答，超过 `qa.max_reply_chars` 的部分截断。
+4. 回复文本按需加上 `@提问者 ` 前缀，每段不超过 500 字，分段发送。
+5. 写入 `qa_log`，记录当时使用的风格版本号。
+
+### 9.2 人设的两部分
+
+- **固定人设**：`persona.system_prompt_base` 中的名称、身份、回答范围、不回答的话题。只能通过修改配置变更。
+- **风格档案**（可变）：结构固定为 `{"tone": "...", "expressions": [...], "emoji_habit": "...", "answer_length": "...", "avoid": [...], "example_dialogs": [{"q": "...", "a": "..."}]}`。初始为空，表示使用默认风格。
+
+### 9.3 风格进化
+
+触发条件（满足任一即执行）：到达 `evolve.time`；或自上次进化以来 `qa_log` 新增条数达到 `evolve.min_new_qa`。
+
+流程：
+
+1. 取最近 `evolve.chat_samples` 条 `chat_sample` 与最近 `evolve.qa_samples` 条 `qa_log`。
+2. 让大模型依据这些材料输出一份新的风格档案，格式必须符合 9.2 的结构，并附一句话说明改动原因。
+3. 校验：必须是合法 JSON 且字段齐全；各文本字段长度不超过 500 字；`example_dialogs` 不超过 5 条。校验失败则放弃本次进化并记录日志。
+4. 保存为新版本并设为当前生效版本；超过 `evolve.keep_versions` 的旧版本删除。
+5. 写一条日志，说明新版本号与改动原因。
+
+约束：进化只改风格档案，不触碰固定人设；任何历史版本都可回退（见第 13 节）。
+
+## 10. 关键词监控
+
+每条规则：
+
+```yaml
+- id: rule-1                 # 唯一标识
+  match: {type: contains, pattern: "关键词"}   # type 为 contains 或 regex
+  groups: [all]              # 生效的群 ID 列表，或 all
+  reply: {type: text, text: "固定回复内容"}     # 或 {type: llm, instruction: "让模型据此生成回复"}
+  cooldown_minutes: 10
+```
+
+- 命中后在群里回复：`reply.type` 为 `text` 时发送固定文本；为 `llm` 时把命中的消息与 `instruction` 交给模型生成回复。
+- 冷却：同一条规则在冷却时间内只回复一次，依据 `keyword_hit` 表判断。
+- 关键词回复同样受第 11 节的限流约束。
+
+## 11. 风控与安全
+
+- 每个群每小时最多 `limit.per_group_hourly` 条回复（问答与关键词合计），每分钟最多 `limit.per_group_per_minute` 条。
+- 两次发送之间等待 `limit.min_interval_seconds` 范围内的随机时长。
+- 免打扰时段 `limit.quiet_hours` 内不发送任何回复。
+- 自动发言存在触发微信风控的可能；发送失败只记录日志，等待下一次触发，不自动重试。
+- 问答与风格进化都会把群聊内容发送到模型服务（经 magpie 网关转发到对应厂商）。风格进化使用的群聊样本已将昵称替换为编号。
+
+## 12. 错误处理
+
+| 情况 | 处理 |
+|---|---|
+| 微信未登录或数据库不可读 | 启动时检查失败则退出并提示；运行中出现则记录错误，下一轮重试 |
+| 模型调用失败或超时 | 不回复，记录错误 |
+| 回复内容为空 | 不回复，记录 |
+| 发送失败 | 记录失败原因，不重试 |
+| 风格档案校验失败 | 放弃本次进化，继续使用当前版本 |
+| 配置缺失或非法 | 启动时报错并指出具体字段 |
+
+## 13. 运行与运维
+
+- 启动：`uv run python -m wechat_group_bot run --config config.yaml`。日志同时输出到控制台与 `log.path`，Ctrl+C 停止。
+- 环境检查：`uv run python -m wechat_group_bot check --config config.yaml`，依次检查微信登录状态、数据库可读、网关可达。
+- 风格版本：`style list` 列出版本，`style show --version N` 查看内容，`style rollback --to N` 回退。
+
+## 14. 测试计划
+
+单元测试（使用假接入层与假模型，不依赖微信和网关）：
+
+- 游标续读：只处理新消息；重启后不重复；首次启动不处理历史消息。
+- 触发判断：@ 命中、前缀命中、问题为空、智能体自身消息被忽略。
+- 关键词：contains 与 regex 匹配、群范围、冷却。
+- 限流：每小时与每分钟上限、免打扰时段。
+- 问答：提示词组装（含风格档案、上下文、匿名化开关）、分段发送、截断。
+- 风格进化：触发条件、档案校验、版本保留数量、回退。
+- 配置：缺失字段报错。
+
+端到端验证（手工）：在仅包含闲置账号与主账号的测试群中，分别验证 @ 问答、关键词回复、风格进化各一次。
+
+## 15. 风险与应对
+
+| 风险 | 应对 |
+|---|---|
+| 微信版本更新导致库失效 | 关注 `wechatauto-replica` 更新；接入层隔离了库的细节 |
+| 闲置账号被风控 | 限流、免打扰、先在测试群验证 |
+| 发送依赖可见的微信窗口 | 文档说明运行条件；发送失败有日志 |
+| 网关或模型不可用 | 调用失败不回复，记录日志 |
+| 风格进化跑偏 | 只改风格档案，保留历史版本，可回退 |
+
+## 16. 未来的扩展
+
+以后需要迁移到 Linux 长期运行时，保持核心模块与智能体模块不变，只替换 `adapter` 层：例如在 Linux 服务器的 Windows 虚拟机中运行本程序，或将接入层拆成独立服务通过 HTTP 供逻辑层调用。

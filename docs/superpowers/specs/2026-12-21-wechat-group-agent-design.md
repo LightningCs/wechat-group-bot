@@ -106,7 +106,7 @@ class WeChatAdapter(Protocol):
 | `qa.context_messages` | `10` | 回答时携带的最近群消息条数 |
 | `qa.anonymize_context` | `false` | 上下文中的成员昵称是否替换为编号 |
 | `qa.max_question_age_minutes` | `10` | 提问产生超过该时长后不再回答，避免补答停机期间的旧问题 |
-| `qa.nicknames_by_group` | `{}` | 按群 ID 覆盖 `bot.nickname`，用于智能体在不同群里群昵称不同的情况 |
+| `bot.nicknames_by_group` | `{}` | 按群 ID 覆盖 `bot.nickname`，用于智能体在不同群里群昵称不同的情况 |
 | `qa.max_reply_chars` | `800` | 单次回答的最大字符数，超出截断 |
 | `groups` | 必填 | 白名单群 ID 列表（`xxxx@chatroom`） |
 | `keywords` | `[]` | 关键词规则列表，结构见第 10 节 |
@@ -149,7 +149,7 @@ class WeChatAdapter(Protocol):
 ## 8. 消息接收与触发规则
 
 - 轮询读取每个白名单群中 `sort_seq` 大于该群游标的消息，每轮最多处理 `poll.batch_size` 条；本轮没读完的留到下一轮，不会遗漏。
-- **@ 触发**：消息文本中包含 `@` + 智能体在该群的名称：该群在 `qa.nicknames_by_group` 中有配置时用配置的名称，否则用 `bot.nickname`。
+- **@ 触发**：消息文本中包含 `@` + 智能体在该群的名称：该群在 `bot.nicknames_by_group` 中有配置时用配置的名称，否则用 `bot.nickname`。
 - **前缀触发**：消息文本以 `qa.prefixes` 中任一前缀开头。
 - 触发后去掉 @ 部分或前缀得到问题文本；问题为空时不处理。
 - 每条消息最多处理一次：无论回答成功、因限流或免打扰而放弃，还是模型或发送失败，游标都会前移，同一条消息不会再次触发。
@@ -184,7 +184,7 @@ class WeChatAdapter(Protocol):
 
 1. 取最近 `evolve.chat_samples` 条 `chat_sample` 与最近 `evolve.qa_samples` 条 `qa_log`。
 2. 让大模型依据这些材料输出一份新的风格档案，格式必须符合 9.2 的结构，并附一句话说明改动原因。
-3. 校验：必须是合法 JSON 且字段齐全；各文本字段长度不超过 500 字；`example_dialogs` 不超过 5 条。校验失败则放弃本次进化并记录日志。
+3. 校验：必须是合法 JSON 对象；出现未知字段或类型错误即视为不合格；缺失的字段按空值处理。各文本字段长度不超过 500 字，`example_dialogs` 不超过 5 条。校验失败或模型调用失败则放弃本次进化、记录日志，并记为「已尝试」，等待下一次触发条件，不会在后续轮询中反复重试。
 4. 保存为新版本并设为当前生效版本；超过 `evolve.keep_versions` 的旧版本删除。
 5. 写一条日志，说明新版本号与改动原因。
 

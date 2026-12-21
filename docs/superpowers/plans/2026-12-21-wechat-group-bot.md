@@ -148,9 +148,11 @@ Expected: 输出 `ok`。
 - [ ] **Step 6: Commit**
 
 ```bash
-git add pyproject.toml .gitignore config.example.yaml src tests
+git add pyproject.toml uv.lock .gitignore config.example.yaml src tests
 git commit -m "chore: 项目骨架与依赖"
 ```
+
+`uv sync` 生成的 `uv.lock` 一并提交，保证别处安装得到相同版本的依赖。
 
 ---
 
@@ -828,10 +830,15 @@ git commit -m "feat: SQLite 存储层"
 ```python
 # tests/helpers.py
 """测试共用的配置与消息构造函数。"""
+from datetime import datetime
+
 import yaml
 
 from wechat_group_bot.config import load_config
 from wechat_group_bot.models import NewMessage
+
+# 固定日期的本地正午：在任何时区都不落在免打扰时段内，测试不依赖运行机器的时区
+TEST_NOW = datetime(2026, 12, 21, 12, 0).timestamp()
 
 BASE_CONFIG = {
     "bot": {"nickname": "小助手"},
@@ -851,7 +858,7 @@ def write_config(tmp_path, **overrides):
 
 
 def msg(text, seq=1, sender="wxid_a", name="甲", group="1@chatroom",
-        is_self=False, is_system=False, msg_time=1000):
+        is_self=False, is_system=False, msg_time=TEST_NOW - 10):
     return NewMessage(group, seq, sender, name, is_self, is_system, text, msg_time)
 ```
 
@@ -892,7 +899,8 @@ def test_per_minute_and_hourly_limits(tmp_path):
 
 
 def test_wait_seconds_in_range(tmp_path):
-    rl = RateLimiter(write_config(tmp_path), randrange=lambda lo, hi: hi)
+    rl = RateLimiter(write_config(tmp_path, limit={"min_interval_seconds": [20, 60]}),
+                     randrange=lambda lo, hi: hi)
     assert rl.wait_seconds() == 60
 
 
@@ -1530,7 +1538,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.helpers import FakeLLM, msg, write_config
+from tests.helpers import TEST_NOW, FakeLLM, msg, write_config
 from wechat_group_bot.adapter.fake import FakeAdapter
 from wechat_group_bot.agent.qa import (ANSWERED, LLM_FAILED, SEND_FAILED, SKIPPED_QUIET,
                                        SKIPPED_RATE_LIMIT, SKIPPED_STALE, AnswerService)
@@ -1538,14 +1546,14 @@ from wechat_group_bot.config import KeywordRule
 from wechat_group_bot.core.ratelimit import RateLimiter
 
 
-def _ts(hour, minute=0):
+def _local_ts(hour, minute=0):
     return datetime(2026, 12, 21, hour, minute).timestamp()
 
 
 @pytest.fixture
 def env(tmp_path, db):
     cfg = write_config(tmp_path)
-    clock = [1000.0]
+    clock = [TEST_NOW]
     adapter = FakeAdapter()
     llm = FakeLLM("这是回答")
     limiter = RateLimiter(cfg, clock=lambda: clock[0], randrange=lambda lo, hi: 0)
@@ -1554,9 +1562,9 @@ def env(tmp_path, db):
 
 
 def test_answer_is_sent_and_logged(env):
-    question = msg("@小助手 你好", seq=2, msg_time=990)
-    context = [msg("大家好", seq=1, msg_time=980)]
-    assert env.service.answer(question, "你好", context, now=1000) == ANSWERED
+    question = msg("@小助手 你好", seq=2)
+    context = [msg("大家好", seq=1)]
+    assert env.service.answer(question, "你好", context, now=TEST_NOW) == ANSWERED
     assert env.adapter.sent == [("1@chatroom", "@甲 这是回答")]
     system_prompt, messages = env.llm.calls[0]
     assert "你是小助手" in system_prompt and "默认风格" in system_prompt
@@ -1565,32 +1573,33 @@ def test_answer_is_sent_and_logged(env):
 
 
 def test_stale_question_is_not_answered(env):
-    assert env.service.answer(msg("@小助手 你好", msg_time=100), "你好", [], now=1000) == SKIPPED_STALE
+    stale = msg("@小助手 你好", msg_time=TEST_NOW - 900)
+    assert env.service.answer(stale, "你好", [], now=TEST_NOW) == SKIPPED_STALE
     assert env.adapter.sent == [] and env.llm.calls == []
 
 
 def test_rate_limit_and_quiet_hours_skip(env):
-    env.clock[0] = _ts(23, 30)
+    env.clock[0] = _local_ts(23, 30)
     question = msg("@小助手 你好", msg_time=int(env.clock[0]) - 10)
     assert env.service.answer(question, "你好", [], now=env.clock[0]) == SKIPPED_QUIET
-    env.clock[0] = 1000.0
-    env.service.answer(msg("@小助手 一", msg_time=990), "一", [], now=1000)
-    assert env.service.answer(msg("@小助手 二", seq=3, msg_time=1001), "二", [], now=1001) == SKIPPED_RATE_LIMIT
+    env.clock[0] = TEST_NOW
+    env.service.answer(msg("@小助手 一"), "一", [], now=TEST_NOW)
+    assert env.service.answer(msg("@小助手 二", seq=3), "二", [], now=TEST_NOW + 1) == SKIPPED_RATE_LIMIT
     assert len(env.adapter.sent) == 1
 
 
 def test_llm_failure_and_send_failure_are_recorded(env):
     env.llm.error = RuntimeError("网关不可用")
-    assert env.service.answer(msg("@小助手 你好", msg_time=990), "你好", [], now=1000) == LLM_FAILED
+    assert env.service.answer(msg("@小助手 你好"), "你好", [], now=TEST_NOW) == LLM_FAILED
     env.llm.error = None
     env.adapter.send_should_fail = True
-    assert env.service.answer(msg("@小助手 再问", seq=3, msg_time=1001), "再问", [], now=1001) == SEND_FAILED
+    assert env.service.answer(msg("@小助手 再问", seq=3), "再问", [], now=TEST_NOW) == SEND_FAILED
     assert env.db.count_answered_qa_since(0) == 0
 
 
 def test_long_reply_is_split_into_segments(env):
     env.llm.replies = ["答" * 1200]
-    env.service.answer(msg("@小助手 你好", msg_time=990), "你好", [], now=1000)
+    env.service.answer(msg("@小助手 你好"), "你好", [], now=TEST_NOW)
     # 回答先按 max_reply_chars 截断到 800 字，加上「@甲 」后共 803 字，分成 500 + 303 两段
     assert [len(text) for _, text in env.adapter.sent] == [500, 303]
     assert env.adapter.sent[0][1].startswith("@甲 ")
@@ -1600,7 +1609,7 @@ def test_keyword_llm_reply_uses_persona(env):
     rule = KeywordRule(id="r1", match_type="contains", pattern="故障", groups=("all",),
                        reply_type="llm", reply_instruction="安抚大家并说明正在处理")
     env.llm.replies = ["别着急，正在处理。"]
-    reply = env.service.generate_keyword_reply(msg("服务器故障", msg_time=990), rule, now=1000)
+    reply = env.service.generate_keyword_reply(msg("服务器故障"), rule, now=TEST_NOW)
     assert reply == "别着急，正在处理。"
     system_prompt, messages = env.llm.calls[0]
     assert "你是小助手" in system_prompt and "安抚大家" in messages[0]["content"]
@@ -1741,6 +1750,10 @@ class AnswerService:
     def send_reply(self, group_id: str, text: str) -> bool:
         return self._send(group_id, text) == "sent"
 
+    def check_rate_limit(self, group_id: str, now: float) -> tuple[bool, str]:
+        """供关键词流程复用的限流检查（免打扰 + 每分钟/每小时上限）。"""
+        return self._limiter.check(group_id, now)
+
     # ---- 内部 ----
     def _send(self, group_id: str, text: str) -> str:
         """发送一条逻辑回复：等待随机间隔、复查免打扰、分段连续发送、计入限流。
@@ -1848,6 +1861,8 @@ def test_run_saves_new_version_and_prunes(db, tmp_path):
     db.add_chat_sample("1@chatroom", "成员2", "又来", msg_time=1, now=_ts(5))
     assert evolver.run(_ts(5)) is None
     assert db.active_style_version() == 1
+    # 失败也记为「已尝试」，不会在下一轮轮询里反复调用模型
+    assert evolver.should_run(_ts(5)) == (False, "")
 
     # 每次进化前都有新样本才会执行；再生成两个版本后，只保留最近 2 个
     llm.replies = [_valid_output("活泼"), _valid_output("沉稳")]
@@ -1934,12 +1949,16 @@ class Evolver:
     def request_run(self, now: float) -> None:
         self._db.set_setting("evolve_force_at", now)
 
+    def _mark_attempted(self, now: float) -> None:
+        """失败也记为已尝试：否则主循环每一轮都会重新触发，造成对模型的连续无效调用。"""
+        self._db.set_setting("last_evolve_at", now)
+
     def run(self, now: float) -> int | None:
         """执行一次进化，返回新版本号；跳过或失败时返回 None。"""
         last = float(self._db.get_setting("last_evolve_at", "0") or 0)
         if self._db.count_chat_samples_since(last) == 0 and self._db.count_answered_qa_since(last) == 0:
             log.info("[evolve] skipped_no_new_samples since=%s", last)
-            self._db.set_setting("last_evolve_at", now)
+            self._mark_attempted(now)
             return None
         prompt = build_evolve_prompt(
             self._db.recent_chat_samples(self._cfg.evolve_chat_samples),
@@ -1949,16 +1968,18 @@ class Evolver:
             raw = self._llm.chat(EVOLVE_SYSTEM_PROMPT, [{"role": "user", "content": prompt}])
         except Exception as exc:
             log.error("[evolve] llm_failed error=%s", exc)
+            self._mark_attempted(now)
             return None
         try:
             rationale, profile = parse_evolve_output(raw)
         except (ValueError, json.JSONDecodeError) as exc:
             log.error("[evolve] invalid_output error=%s", exc)
+            self._mark_attempted(now)
             return None
         version = self._db.save_style(profile.to_json(), rationale, now)
         self._db.set_style_version(version)
         self._db.prune_styles(self._cfg.evolve_keep_versions)
-        self._db.set_setting("last_evolve_at", now)
+        self._mark_attempted(now)
         self._db.prune(self._cfg.chat_sample_retention_days, self._cfg.keyword_hit_retention_days, now)
         log.info("[evolve] style_version=%s rationale=%s", version, rationale)
         return version
@@ -2017,7 +2038,7 @@ git commit -m "feat: 风格进化"
 # tests/test_runner.py
 from types import SimpleNamespace
 
-from tests.helpers import FakeLLM, msg, write_config
+from tests.helpers import TEST_NOW, FakeLLM, msg, write_config
 from wechat_group_bot.adapter.fake import FakeAdapter
 from wechat_group_bot.agent.evolve import Evolver
 from wechat_group_bot.agent.qa import AnswerService
@@ -2040,9 +2061,9 @@ class RecordingEvolver(Evolver):
         return super().run(now)
 
 
-def make_env(tmp_path, db, **overrides):
-    cfg = write_config(tmp_path, keywords=KEYWORD_RULES, **overrides)
-    clock = [1000.0]
+def make_env(tmp_path, db, keywords=KEYWORD_RULES, **overrides):
+    cfg = write_config(tmp_path, keywords=keywords, **overrides)
+    clock = [TEST_NOW]
     adapter = FakeAdapter()
     llm = FakeLLM("回答")
     limiter = RateLimiter(cfg, clock=lambda: clock[0], randrange=lambda lo, hi: 0)
@@ -2055,11 +2076,11 @@ def make_env(tmp_path, db, **overrides):
 
 def test_first_run_skips_history_and_cursor_advances(tmp_path, db):
     env = make_env(tmp_path, db)
-    env.adapter.add(msg("旧消息1", seq=1, msg_time=900), msg("旧消息2", seq=2, msg_time=901))
+    env.adapter.add(msg("旧消息1", seq=1), msg("旧消息2", seq=2))
     env.runner.startup()
     assert db.get_cursor("1@chatroom") == 2
     assert env.runner.tick() == 0
-    env.adapter.add(msg("@小助手 你好", seq=3, msg_time=1000))
+    env.adapter.add(msg("@小助手 你好", seq=3))
     assert env.runner.tick() == 1
     assert db.get_cursor("1@chatroom") == 3
     assert len(env.adapter.sent) == 1
@@ -2082,23 +2103,35 @@ def test_routes_sample_keyword_and_question(tmp_path, db):
     # 同一轮里先后回复两条，放宽每分钟上限以免第二条被限流；限流本身在 test_qa.py 里验证
     env = make_env(tmp_path, db, limit={"min_interval_seconds": [0, 0], "per_group_per_minute": 10})
     env.runner.startup()
-    env.adapter.add(msg("吃了吗", seq=1, msg_time=1000),
-                    msg("服务器故障", seq=2, msg_time=1001),
-                    msg("@小助手 怎么回事", seq=3, msg_time=1002))
+    env.adapter.add(msg("吃了吗", seq=1), msg("服务器故障", seq=2), msg("@小助手 怎么回事", seq=3))
     assert env.runner.tick() == 3
     assert env.adapter.sent == [("1@chatroom", "正在处理"), ("1@chatroom", "@甲 回答")]
     assert db.count_chat_samples_since(0) == 1
     # 冷却期内同一规则再次命中，不重复回复
-    env.adapter.add(msg("又故障了", seq=4, msg_time=1003))
+    env.adapter.add(msg("又故障了", seq=4))
     env.runner.tick()
     assert len(env.adapter.sent) == 2
+
+
+def test_keyword_replies_obey_rate_limit(tmp_path, db):
+    # 不同规则连续命中时，关键词回复同样受「每群每分钟 1 条」约束
+    env = make_env(tmp_path, db, keywords=[
+        {"id": "r1", "match": {"type": "contains", "pattern": "故障"}, "groups": ["all"],
+         "reply": {"type": "text", "text": "A"}},
+        {"id": "r2", "match": {"type": "contains", "pattern": "紧急"}, "groups": ["all"],
+         "reply": {"type": "text", "text": "B"}},
+    ])
+    env.runner.startup()
+    env.adapter.add(msg("故障", seq=1), msg("紧急", seq=2))
+    assert env.runner.tick() == 2
+    assert env.adapter.sent == [("1@chatroom", "A")]
 
 
 def test_failed_send_is_not_replayed(tmp_path, db):
     env = make_env(tmp_path, db)
     env.runner.startup()
     env.adapter.send_should_fail = True
-    env.adapter.add(msg("@小助手 一", seq=1, msg_time=1000))
+    env.adapter.add(msg("@小助手 一", seq=1))
     env.runner.tick()
     assert db.get_cursor("1@chatroom") == 1
     assert db.count_answered_qa_since(0) == 0
@@ -2214,6 +2247,12 @@ class Runner:
         if in_cooldown(self._db, message.group_id, rule, now):
             log.info("[runner] keyword_in_cooldown group_id=%s rule_id=%s", message.group_id, rule.id)
             return
+        allowed, reason = self._qa.check_rate_limit(message.group_id, now)
+        if not allowed:
+            # 关键词回复与问答共用每分钟/每小时上限；未回复的命中不计入冷却
+            log.info("[runner] keyword_rate_limited group_id=%s rule_id=%s reason=%s",
+                     message.group_id, rule.id, reason)
+            return
         hit_id = self._db.add_keyword_hit(message.group_id, rule.id, message.sort_seq, now)
         if rule.reply_type == "text":
             text = rule.reply_text
@@ -2240,7 +2279,7 @@ class Runner:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `uv run pytest tests/test_runner.py -v`
-Expected: 5 个测试全部 PASS。
+Expected: 6 个测试全部 PASS。
 
 - [ ] **Step 5: Commit**
 
@@ -2291,7 +2330,9 @@ class FakeRawDb:
         return [{"username": "1@chatroom", "name": "测试群", "owner": "x", "member_count": 3, "members": []}]
 
     def get_new_messages(self, user, since_seq=0, limit=200):
-        return [r for r in self.rows if r["sort_seq"] > since_seq][:limit]
+        # 与真实库一致：按 sort_seq 升序返回
+        rows = sorted((r for r in self.rows if r["sort_seq"] > since_seq), key=lambda r: r["sort_seq"])
+        return rows[:limit]
 
     def get_messages(self, user, limit=20, offset=0):
         return sorted(self.rows, key=lambda r: -r["sort_seq"])[offset:offset + limit]
@@ -2385,7 +2426,8 @@ class WechatautoReplicaAdapter:
 
     def messages_after(self, group_id: str, after_sort_seq: int, limit: int) -> list[NewMessage]:
         rows = self._ensure().get_new_messages(group_id, since_seq=after_sort_seq, limit=limit)
-        return [self._to_message(group_id, row) for row in rows]
+        # 不依赖库的返回顺序，统一按 sort_seq 升序
+        return [self._to_message(group_id, row) for row in sorted(rows, key=lambda r: int(r["sort_seq"]))]
 
     def recent_messages(self, group_id: str, limit: int) -> list[NewMessage]:
         rows = self._ensure().get_messages(group_id, limit=limit)
@@ -2398,7 +2440,10 @@ class WechatautoReplicaAdapter:
         except Exception as exc:
             log.error("[adapter] send_failed group_id=%s error=%s: %s", group_id, type(exc).__name__, exc)
             return SendResult(False, f"{type(exc).__name__}: {exc}")
-        ok = bool(getattr(response, "is_success", getattr(response, "success", True)))
+        if isinstance(response, bool):
+            ok = response
+        else:
+            ok = bool(getattr(response, "is_success", getattr(response, "success", True)))
         if not ok:
             log.error("[adapter] send_failed group_id=%s response=%s", group_id, response)
         return SendResult(ok, "" if ok else str(getattr(response, "message", response)))
@@ -2425,7 +2470,10 @@ class WechatautoReplicaAdapter:
         content = str(row.get("content") or "")
         sender = str(row.get("sender_username") or "")
         text = content
-        if not sender and ":\n" in content:
+        # 群消息的正文前面带着「发送者wxid:\n」前缀；无论库是否单独给出 sender_username，都把前缀剥掉
+        if sender and content.startswith(f"{sender}:\n"):
+            text = content[len(sender) + 2:]
+        elif not sender and ":\n" in content:
             head, body = content.split(":\n", 1)
             if head and " " not in head:
                 sender, text = head, body
@@ -2601,8 +2649,14 @@ def _open_db(cfg) -> Database:
 def cmd_run(args) -> int:
     cfg = load_config(args.config)
     setup_logging(cfg.log_path)
-    db = _open_db(cfg)
     adapter = WechatautoReplicaAdapter()
+    ok, detail = adapter.check()
+    if not ok:
+        # 微信未登录或数据库不可读时直接提示，而不是在后台循环里反复报错
+        print(f"无法连接微信数据库：{detail}。请确认微信已登录后再启动。", file=sys.stderr)
+        log.error("[cli] adapter_check_failed error=%s", detail)
+        return 1
+    db = _open_db(cfg)
     llm = LLMClient(cfg.llm_base_url, cfg.llm_model, cfg.llm_timeout_seconds, cfg.llm_api_key)
     limiter = RateLimiter(cfg)
     qa = AnswerService(db, adapter, llm, cfg, limiter)
@@ -2670,27 +2724,29 @@ def cmd_style(args) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="wechat_group_bot", description="微信群智能体")
     sub = parser.add_subparsers(dest="command", required=True)
-    run = sub.add_parser("run", help="启动常驻服务")
-    check = sub.add_parser("check", help="检查微信与模型网关")
+    # --config 只加在叶子命令上：argparse 不允许把父命令的参数写在子命令之后，
+    # 而「groups list --config x」这种写法要求由叶子解析器识别它
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config", default="config.yaml")
+    run = sub.add_parser("run", help="启动常驻服务", parents=[common])
+    check = sub.add_parser("check", help="检查微信与模型网关", parents=[common])
     groups = sub.add_parser("groups", help="群相关命令")
     style = sub.add_parser("style", help="风格版本管理")
     group_sub = groups.add_subparsers(dest="action", required=True)
-    group_sub.add_parser("list", help="列出群名与群 ID")
+    group_sub.add_parser("list", help="列出群名与群 ID", parents=[common])
     style_sub = style.add_subparsers(dest="action", required=True)
-    style_sub.add_parser("list", help="列出风格版本")
-    show = style_sub.add_parser("show", help="查看某个版本")
+    style_sub.add_parser("list", help="列出风格版本", parents=[common])
+    show = style_sub.add_parser("show", help="查看某个版本", parents=[common])
     show.add_argument("--version", type=int, required=True)
-    rollback = style_sub.add_parser("rollback", help="回退到某个版本")
+    rollback = style_sub.add_parser("rollback", help="回退到某个版本", parents=[common])
     rollback.add_argument("--to", type=int, required=True)
-    evolve = style_sub.add_parser("evolve", help="登记一次手动进化")
+    evolve = style_sub.add_parser("evolve", help="登记一次手动进化", parents=[common])
     evolve.add_argument("--now", action="store_true", required=True)
 
     run.set_defaults(func=cmd_run)
     check.set_defaults(func=cmd_check)
     groups.set_defaults(func=cmd_groups, action="list")
     style.set_defaults(func=cmd_style)
-    for sub_parser in (run, check, groups, style):
-        sub_parser.add_argument("--config", default="config.yaml")
 
     args = parser.parse_args(argv)
     try:
@@ -2797,7 +2853,7 @@ uv run python -m wechat_group_bot style evolve --now
 - [ ] **Step 2: 运行全部单元测试**
 
 Run: `uv run pytest -v`
-Expected: 全部 PASS（`test_config.py` 8 个、`test_db.py` 5 个、`test_ratelimit.py` 4 个、`test_core.py` 6 个、`test_persona.py` 3 个、`test_qa.py` 6 个、`test_evolve.py` 4 个、`test_runner.py` 5 个、`test_adapter.py` 4 个、`test_cli.py` 2 个，共 47 个）。
+Expected: 全部 PASS（`test_config.py` 8 个、`test_db.py` 5 个、`test_ratelimit.py` 4 个、`test_core.py` 6 个、`test_persona.py` 3 个、`test_qa.py` 6 个、`test_evolve.py` 4 个、`test_runner.py` 6 个、`test_adapter.py` 4 个、`test_cli.py` 2 个，共 48 个）。
 
 - [ ] **Step 3: 端到端手工验证（需要一个只含闲置账号与主账号的测试群）**
 

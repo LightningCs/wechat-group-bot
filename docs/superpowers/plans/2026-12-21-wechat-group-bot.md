@@ -2374,6 +2374,7 @@ git commit -m "feat: 主循环"
 
 ```python
 # tests/test_adapter.py
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -2458,6 +2459,18 @@ def test_send_targets_group_name(adapter):
     adapter._quick_send = lambda text, who: sent_to.append(who) or SimpleNamespace(is_success=True)
     assert adapter.send_text("1@chatroom", "hi").ok
     assert sent_to == ["测试群"]
+
+
+def test_nickname_lookup_failure_degrades_with_warning(adapter, caplog):
+    # 取不到昵称时消息照常解析（退回显示 wxid），并留下可检索的告警日志
+    def raise_nickname(username):
+        raise RuntimeError("昵称查询失败")
+
+    adapter._db.get_nickname = raise_nickname
+    with caplog.at_level(logging.WARNING, logger="wechat_group_bot.adapter"):
+        message = adapter.recent_messages("1@chatroom", 1)[0]
+    assert message.sender_id == "wxid_b" and message.sender_name == ""
+    assert "nickname_lookup_failed" in caplog.text
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -2588,8 +2601,10 @@ class WechatautoReplicaAdapter:
         if sender_id not in self._names:
             try:
                 self._names[sender_id] = str(self._db.get_nickname(sender_id) or "")
-            except Exception:
-                # 取不到昵称不影响处理：上下文里会退回显示 wxid
+            except Exception as exc:
+                # 取不到昵称不影响处理：上下文里会退回显示 wxid，但降级必须留下日志
+                log.warning("[adapter] nickname_lookup_failed sender_id=%s error=%s: %s",
+                            sender_id, type(exc).__name__, exc)
                 self._names[sender_id] = ""
         return self._names[sender_id]
 ```
@@ -2597,7 +2612,7 @@ class WechatautoReplicaAdapter:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `uv run pytest tests/test_adapter.py -v`
-Expected: 5 个测试全部 PASS。
+Expected: 6 个测试全部 PASS。
 
 - [ ] **Step 5: 编写手工验证脚本 `scripts/verify_adapter.py`**
 
@@ -2949,7 +2964,7 @@ uv run python -m wechat_group_bot style evolve --now
 - [ ] **Step 2: 运行全部单元测试**
 
 Run: `uv run pytest -v`
-Expected: 全部 PASS（`test_config.py` 9 个、`test_db.py` 5 个、`test_ratelimit.py` 4 个、`test_core.py` 6 个、`test_persona.py` 3 个、`test_fake_adapter.py` 1 个、`test_qa.py` 7 个、`test_evolve.py` 4 个、`test_runner.py` 7 个、`test_adapter.py` 5 个、`test_cli.py` 2 个，共 53 个）。
+Expected: 全部 PASS（`test_config.py` 9 个、`test_db.py` 5 个、`test_ratelimit.py` 4 个、`test_core.py` 6 个、`test_persona.py` 3 个、`test_fake_adapter.py` 1 个、`test_qa.py` 7 个、`test_evolve.py` 4 个、`test_runner.py` 7 个、`test_adapter.py` 6 个、`test_cli.py` 2 个，共 54 个）。
 
 - [ ] **Step 3: 端到端手工验证（需要一个只含闲置账号与主账号的测试群）**
 

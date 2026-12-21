@@ -1,3 +1,4 @@
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -82,3 +83,15 @@ def test_send_targets_group_name(adapter):
     adapter._quick_send = lambda text, who: sent_to.append(who) or SimpleNamespace(is_success=True)
     assert adapter.send_text("1@chatroom", "hi").ok
     assert sent_to == ["测试群"]
+
+
+def test_nickname_lookup_failure_degrades_with_warning(adapter, caplog):
+    # 取不到昵称时消息照常解析（退回显示 wxid），并留下可检索的告警日志
+    def raise_nickname(username):
+        raise RuntimeError("昵称查询失败")
+
+    adapter._db.get_nickname = raise_nickname
+    with caplog.at_level(logging.WARNING, logger="wechat_group_bot.adapter"):
+        message = adapter.recent_messages("1@chatroom", 1)[0]
+    assert message.sender_id == "wxid_b" and message.sender_name == ""
+    assert "nickname_lookup_failed" in caplog.text

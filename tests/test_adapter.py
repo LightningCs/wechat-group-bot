@@ -187,3 +187,21 @@ def test_send_reports_db_failure_without_falling_back_to_group_id(adapter):
     result = adapter.send_text("1@chatroom", "hi")
     assert not result.ok and "closed" in result.error
     assert sent_to == [] and adapter._db is None
+
+
+def test_duplicate_group_name_blocks_sending(caplog):
+    # 多个群同名时，库按名称搜索会话无法确定目标群：宁可发送失败，也不能冒发错群的风险
+    raw = FakeRawDb()
+    raw.get_groups = lambda: [
+        {"username": "1@chatroom", "name": "测试群"},
+        {"username": "2@chatroom", "name": "测试群"},
+    ]
+    adapter = WechatautoReplicaAdapter()
+    adapter._db, adapter._self_id = raw, "wxid_me"
+    sent_to = []
+    adapter._quick_send = lambda text, who: sent_to.append(who) or SimpleNamespace(is_success=True)
+    with caplog.at_level(logging.ERROR, logger="wechat_group_bot.adapter"):
+        result = adapter.send_text("1@chatroom", "hi")
+    assert not result.ok and "群名重复" in result.error
+    assert sent_to == []
+    assert "[adapter] duplicate_group_name group_id=1@chatroom name=测试群" in caplog.text

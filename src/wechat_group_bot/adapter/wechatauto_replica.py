@@ -24,6 +24,10 @@ def _load_quick_send() -> Callable[[str, str], object]:
     return quick_send
 
 
+class DuplicateGroupNameError(Exception):
+    """目标群与另一个群同名：库按名称打开会话，无法保证发到的是目标群。"""
+
+
 class WechatautoReplicaAdapter:
     def __init__(self, account: str | None = None):
         self._account = account
@@ -73,6 +77,9 @@ class WechatautoReplicaAdapter:
             # 而是与发送阶段的异常一样作为发送失败返回；连接缓存已在 list_groups 里清空
             target = self._group_name(group_id)
             response = quick_send(text, target)
+        except DuplicateGroupNameError as exc:
+            # 群名重复的原因已在 _group_name 里记录；这里不退回群 ID、也不尝试发送
+            return SendResult(False, str(exc))
         except Exception as exc:
             log.error("[adapter] send_failed group_id=%s error=%s: %s", group_id, type(exc).__name__, exc)
             return SendResult(False, f"{type(exc).__name__}: {exc}")
@@ -91,14 +98,20 @@ class WechatautoReplicaAdapter:
     def _group_name(self, group_id: str) -> str:
         """把群 ID 解析成库打开会话时使用的群名。
 
-        群列表里找不到这个群时退回群 ID；数据库故障时异常原样抛出（连接缓存已在 list_groups 里清空），
-        由 send_text 报告失败，而不是在出错时盲目退回群 ID。
+        群列表里找不到这个群时退回群 ID；目标群与别的群同名时抛出 DuplicateGroupNameError；
+        数据库故障时异常原样抛出（连接缓存已在 list_groups 里清空）。
+        后两种情况都由 send_text 报告失败，而不是在出错时盲目退回群 ID。
         """
-        for group in self.list_groups():
-            if group.group_id == group_id:
-                return group.name
-        log.warning("[adapter] group_name_missing group_id=%s", group_id)
-        return group_id
+        groups = self.list_groups()
+        name = next((g.name for g in groups if g.group_id == group_id), None)
+        if name is None:
+            log.warning("[adapter] group_name_missing group_id=%s", group_id)
+            return group_id
+        if name and any(g.name == name for g in groups if g.group_id != group_id):
+            # 库按名称搜索并打开会话：同名的群不止一个时，无法保证打开的是目标群
+            log.error("[adapter] duplicate_group_name group_id=%s name=%s", group_id, name)
+            raise DuplicateGroupNameError("群名重复，无法唯一定位")
+        return name
 
     def check(self) -> tuple[bool, str]:
         """环境检查：能否连接微信数据库并识别当前账号。"""

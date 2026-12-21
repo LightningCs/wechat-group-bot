@@ -24,6 +24,13 @@ def _load_quick_send() -> Callable[[str, str], object]:
     return quick_send
 
 
+def _load_gui_factory() -> Callable[[int], object]:
+    """返回按主窗口句柄构造发送器的函数；指定账号发送时用它绑定到该账号的窗口。"""
+    from wechatauto.guia import WeChatGUI  # 延迟导入：单元测试不依赖真实库
+
+    return lambda hwnd: WeChatGUI(hwnd=hwnd)
+
+
 def list_detected_accounts() -> list[dict]:
     """列出本机数据目录下的全部微信账号（目录名、wxid、最近活动时间）。
 
@@ -39,6 +46,18 @@ class DuplicateGroupNameError(Exception):
     """目标群与另一个群同名：库按名称打开会话，无法保证发到的是目标群。"""
 
 
+def _extract_account_wxid(pid: int) -> str:
+    """返回某个微信进程所登录账号的 wxid；取不到时返回空串并记录日志。"""
+    from wechatauto.db import extract_master_key_from_cfg  # 延迟导入：单元测试不依赖真实库
+
+    try:
+        info = extract_master_key_from_cfg(pid)
+    except Exception as exc:
+        log.warning("[adapter] account_probe_failed pid=%s error=%s: %s", pid, type(exc).__name__, exc)
+        return ""
+    return str(info[2]) if info else ""
+
+
 class WechatautoReplicaAdapter:
     def __init__(self, account: str | None = None):
         self._account = account
@@ -46,6 +65,7 @@ class WechatautoReplicaAdapter:
         self._self_id = ""
         self._names: dict[str, str] = {}
         self._quick_send: Callable[[str, str], object] | None = None
+        self._gui_factory: Callable[[int], object] | None = None
 
     # ---- WeChatAdapter 接口 ----
     def list_groups(self) -> list[GroupInfo]:
@@ -81,13 +101,12 @@ class WechatautoReplicaAdapter:
         return [self._to_message(group_id, row) for row in reversed(rows)]
 
     def send_text(self, group_id: str, text: str) -> SendResult:
-        quick_send = self._quick_send or _load_quick_send()
         try:
             # 库按会话名称打开聊天窗口，群 ID 未必能直接被识别：先解析成群名，解析不到时再用群 ID。
             # 解析群名时若数据库故障，不会退回群 ID 盲发（库按名称搜索会话，可能发到错误的会话），
             # 而是与发送阶段的异常一样作为发送失败返回；连接缓存已在 list_groups 里清空
             target = self._group_name(group_id)
-            response = quick_send(text, target)
+            response = self._deliver(text, target)
         except DuplicateGroupNameError as exc:
             # 群名重复的原因已在 _group_name 里记录；这里不退回群 ID、也不尝试发送
             return SendResult(False, str(exc))
@@ -105,6 +124,81 @@ class WechatautoReplicaAdapter:
         if detail is None and isinstance(response, dict):
             detail = response.get("message")
         return SendResult(ok, "" if ok else str(detail or response))
+
+    def _deliver(self, text: str, target: str) -> object:
+        """把文本发到指定会话。
+
+        多个微信同时登录时，库默认按窗口标题找「微信」主窗口，可能选到别的账号；
+        指定了 bot.account 时，改为先找到该账号对应的进程，再用它的主窗口发送，
+        确保消息是从智能体账号发出的。
+        """
+        if self._quick_send is not None:
+            return self._quick_send(text, target)
+        if not self._account:
+            # 未指定账号（单开场景）：交给库自己选择窗口
+            return _load_quick_send()(text, target)
+        hwnd = self._account_main_hwnd()
+        if hwnd is None:
+            raise RuntimeError("找不到智能体账号对应的微信主窗口，请确认该账号的微信已登录且窗口已打开")
+        gui = self._gui_factory or _load_gui_factory()
+        return gui(hwnd).send_msg(text, target)
+
+    def _account_main_hwnd(self) -> int | None:
+        """定位指定账号的微信主窗口句柄：先用密钥提取接口找出登录该账号的进程，再找它的主窗口。"""
+        db = self._ensure()
+        wxid = str(getattr(db, "wxid", "") or "")
+        if not wxid:
+            # 库用「目录名去掉末尾 4 位后缀」作为 wxid
+            wxid = self._account.rsplit("_", 1)[0]
+        for pid in self._weixin_pids():
+            if _extract_account_wxid(pid) == wxid:
+                return self._main_hwnd_of_pid(pid)
+        log.error("[adapter] account_process_not_found wxid=%s", wxid)
+        return None
+
+    @staticmethod
+    def _weixin_pids() -> list[int]:
+        import psutil  # wechatauto-replica 的依赖
+
+        return [p.pid for p in psutil.process_iter(["pid", "name"]) if (p.info["name"] or "").lower() == "weixin.exe"]
+
+    @staticmethod
+    def _main_hwnd_of_pid(pid: int) -> int | None:
+        """在指定进程的可见顶层窗口里找微信主窗口（与库的判定口径一致），取面积最大的一个。"""
+        import ctypes
+        import ctypes.wintypes as wintypes
+
+        from wechatauto import guia  # 延迟导入：单元测试不依赖真实库
+
+        user32 = ctypes.windll.user32
+        candidates: list[tuple[int, int]] = []
+
+        def callback(hwnd, _):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            owner = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value != pid:
+                return True
+            title = ctypes.create_unicode_buffer(256)
+            cls = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, title, 256)
+            user32.GetClassNameW(hwnd, cls, 256)
+            class_prefix = getattr(guia, "WX_MAIN_WIN_CLASS_PREFIX", "Qt")
+            title_keywords = getattr(guia, "MAIN_TITLE_KEYWORDS", ("微信", "Weixin"))
+            if not (cls.value.startswith(class_prefix) or any(k in title.value for k in title_keywords)):
+                return True
+            rect = wintypes.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            width, height = rect.right - rect.left, rect.bottom - rect.top
+            if width <= 0 or height <= 0:
+                return True
+            candidates.append((width * height, hwnd))
+            return True
+
+        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)(callback)
+        user32.EnumWindows(enum_proc, 0)
+        return max(candidates)[1] if candidates else None
 
     def _group_name(self, group_id: str) -> str:
         """把群 ID 解析成库打开会话时使用的群名。

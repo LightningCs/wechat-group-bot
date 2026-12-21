@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from wechat_group_bot.adapter import wechatauto_replica as adapter_module
 from wechat_group_bot.adapter.wechatauto_replica import TIE_OVERFETCH, WechatautoReplicaAdapter
 from wechat_group_bot.models import GroupInfo
 
@@ -221,3 +222,36 @@ def test_empty_self_id_fails_fast(monkeypatch, self_info):
         adapter.list_groups()
     assert adapter._db is None
     assert adapter.check() == (False, "RuntimeError: 无法识别当前登录的微信账号")
+
+
+def test_pinned_account_sends_through_its_own_window(adapter, monkeypatch):
+    # 多个微信同时登录时：按账号找到对应进程，再通过该进程的主窗口发送，而不是库自动选择的窗口
+    adapter._account = "wxid_me_14e2"
+    adapter._db.wxid = "wxid_me"
+    monkeypatch.setattr(WechatautoReplicaAdapter, "_weixin_pids", staticmethod(lambda: [11, 22]))
+    monkeypatch.setattr(adapter_module, "_extract_account_wxid",
+                        lambda pid: {11: "wxid_other", 22: "wxid_me"}.get(pid, ""))
+    monkeypatch.setattr(WechatautoReplicaAdapter, "_main_hwnd_of_pid",
+                        staticmethod(lambda pid: {22: 4321}.get(pid)))
+    sent = []
+
+    class FakeGui:
+        def __init__(self, hwnd):
+            self.hwnd = hwnd
+
+        def send_msg(self, text, who):
+            sent.append((self.hwnd, who, text))
+            return SimpleNamespace(is_success=True)
+
+    adapter._gui_factory = FakeGui
+    assert adapter.send_text("1@chatroom", "hi").ok
+    assert sent == [(4321, "测试群", "hi")]
+
+
+def test_pinned_account_without_window_fails(adapter, monkeypatch):
+    # 找不到账号对应的微信窗口时明确失败，不退回到库自动选择的窗口（那可能是别的账号）
+    adapter._account = "wxid_me_14e2"
+    monkeypatch.setattr(WechatautoReplicaAdapter, "_weixin_pids", staticmethod(lambda: [11]))
+    monkeypatch.setattr(adapter_module, "_extract_account_wxid", lambda pid: "wxid_other")
+    result = adapter.send_text("1@chatroom", "hi")
+    assert not result.ok and "微信主窗口" in result.error

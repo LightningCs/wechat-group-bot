@@ -100,6 +100,7 @@ class Runner:
         elif decision.kind == "sample":
             self._db.add_chat_sample(message.group_id, self._alias(message.sender_id),
                                      message.text, message.msg_time, now)
+        # media（图片、文件）没有对应分支：这类消息只用于问答上下文，既不回复也不写群聊样本
 
     def _context_for(self, message: NewMessage) -> list[NewMessage]:
         """提问之前的最近若干条消息；多取一条是为了把提问本身排除掉。"""

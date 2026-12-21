@@ -66,6 +66,17 @@ def test_route(tmp_path):
     assert route(msg("吃了吗", is_self=True), cfg).kind == "ignore"
 
 
+def test_route_media_messages(tmp_path):
+    # 图片与文件不是提问，也不参与关键词匹配：它们只作为问答上下文
+    cfg = write_config(tmp_path, keywords=RULES)
+    image = route(msg("", msg_type="图片"), cfg)
+    assert (image.kind, image.question, image.rule) == ("media", "", None)
+    # 文件名里恰好带有关键词也不触发关键词回复：文件名不是群友的发言
+    assert route(msg("服务器故障.log", msg_type="文件"), cfg).kind == "media"
+    # 自己发的图片仍然忽略
+    assert route(msg("", msg_type="图片", is_self=True), cfg).kind == "ignore"
+
+
 def test_in_cooldown_counts_replied_hits_per_group(db):
     rule = KeywordRule(id="r1", match_type="contains", pattern="x", groups=("all",),
                        reply_type="text", reply_text="A", cooldown_minutes=10)

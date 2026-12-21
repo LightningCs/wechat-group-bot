@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from wechat_group_bot.models import NewMessage
+from wechat_group_bot.models import FILE_MSG, IMAGE_MSG, NewMessage
 
 MAX_FIELD_CHARS = 500
 MAX_EXAMPLES = 5
@@ -114,6 +114,15 @@ def render_system_prompt(base: str, profile: StyleProfile) -> str:
     return f"{base.strip()}\n\n【说话风格】\n{profile.render()}\n\n{REPLY_RULES}"
 
 
+def _display_text(m: NewMessage) -> str:
+    """消息在对话记录里的显示文本：媒体消息没有可读的正文（图片为空、文件只有文件名），用占位符代替。"""
+    if m.msg_type == IMAGE_MSG:
+        return "[图片]"
+    if m.msg_type == FILE_MSG:
+        return f"[文件：{m.text}]" if m.text else "[文件]"
+    return m.text
+
+
 def build_context_messages(messages: list[NewMessage], anonymize: bool) -> list[dict]:
     """把最近的群消息转成对话记录：智能体自己的话作为助手消息，其他人的话前面标注发言人。"""
     result: list[dict] = []
@@ -122,12 +131,12 @@ def build_context_messages(messages: list[NewMessage], anonymize: bool) -> list[
         if m.is_system:
             continue
         if m.is_self:
-            result.append({"role": "assistant", "content": m.text})
+            result.append({"role": "assistant", "content": _display_text(m)})
             continue
         name = m.sender_name or m.sender_id
         if anonymize:
             if m.sender_id not in aliases:
                 aliases[m.sender_id] = f"成员{len(aliases) + 1}"
             name = aliases[m.sender_id]
-        result.append({"role": "user", "content": f"{name}: {m.text}"})
+        result.append({"role": "user", "content": f"{name}: {_display_text(m)}"})
     return result

@@ -45,3 +45,24 @@ def test_context_roles_and_anonymization():
         [msg("大家好"), msg("我", sender="wxid_b", name="乙"), msg("又是我")], anonymize=True
     )
     assert [c["content"] for c in anonymized] == ["成员1: 大家好", "成员2: 我", "成员1: 又是我"]
+
+
+def test_context_media_placeholders():
+    # 图片与文件没有可读的正文，上下文里用占位符代替；角色仍按发送者区分，发言人标注与文字消息一致
+    context = build_context_messages(
+        [msg("", msg_type="图片"), msg("周报.pdf", msg_type="文件"), msg("", msg_type="文件"),
+         msg("", msg_type="图片", is_self=True), msg("[图片]", is_system=True),
+         msg("", msg_type="图片", sender="wxid_b", name="乙")],
+        anonymize=False,
+    )
+    assert context == [
+        {"role": "user", "content": "甲: [图片]"},
+        {"role": "user", "content": "甲: [文件：周报.pdf]"},
+        {"role": "user", "content": "甲: [文件]"},  # 取不到文件名
+        {"role": "assistant", "content": "[图片]"},
+        {"role": "user", "content": "乙: [图片]"},
+    ]
+    # 系统消息不进上下文；匿名化时媒体消息与文字消息一样用编号代替发言人
+    assert [c["content"] for c in build_context_messages([msg("", msg_type="文件")], anonymize=True)] == [
+        "成员1: [文件]",
+    ]

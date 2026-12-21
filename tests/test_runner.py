@@ -174,6 +174,21 @@ def test_cursor_advances_before_handling(tmp_path, db):
     assert cursor_when_handling == [1, 2]
 
 
+def test_media_messages_are_context_only(tmp_path, db):
+    # 图片与文件不写群聊样本（风格进化不学习它们），但会出现在之后的问答上下文里
+    env = make_env(tmp_path, db)
+    env.runner.startup()
+    env.adapter.add(msg("", seq=1, msg_type="图片"), msg("周报.pdf", seq=2, msg_type="文件"),
+                    msg("吃了吗", seq=3))
+    assert env.runner.tick() == 3
+    assert db.count_chat_samples_since(0) == 1  # 只有那条文字消息
+    env.adapter.add(msg("@小助手 图里是什么", seq=4))
+    env.runner.tick()
+    assert env.llm.calls[0][1][:2] == [{"role": "user", "content": "甲: [图片]"},
+                                       {"role": "user", "content": "甲: [文件：周报.pdf]"}]
+    assert env.adapter.sent == [("1@chatroom", "回答")]
+
+
 def test_failing_group_does_not_block_other_groups(tmp_path, db, caplog):
     # 某个群轮询出错（如数据库故障）时，其余群照常处理，进化检查也照常执行
     class FlakyAdapter(FakeAdapter):

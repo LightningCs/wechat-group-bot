@@ -107,6 +107,19 @@ def test_keyword_replies_obey_rate_limit(tmp_path, db):
     assert env.adapter.sent == [("1@chatroom", "A")]
 
 
+def test_stale_keyword_hit_is_skipped(tmp_path, db, caplog):
+    # 关键词命中与问答一样受 qa.max_question_age_minutes 限制：停机期间积压的旧消息即使命中规则，
+    # 也只记日志，不回复、不写命中记录；同一规则的新消息照常回复，不受旧消息影响
+    env = make_env(tmp_path, db)
+    env.runner.startup()
+    env.adapter.add(msg("服务器故障", seq=1, msg_time=TEST_NOW - 11 * 60), msg("服务器故障", seq=2))
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.runner"):
+        assert env.runner.tick() == 2
+    assert env.adapter.sent == [("1@chatroom", "正在处理")]
+    assert db._conn.execute("SELECT COUNT(*) FROM keyword_hit").fetchone()[0] == 1
+    assert "[runner] keyword_stale group_id=1@chatroom rule_id=r1" in caplog.text
+
+
 def test_failed_send_is_not_replayed(tmp_path, db):
     env = make_env(tmp_path, db)
     env.runner.startup()

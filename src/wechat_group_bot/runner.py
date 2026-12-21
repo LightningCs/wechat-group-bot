@@ -16,6 +16,7 @@ from wechat_group_bot.config import Config, KeywordRule
 from wechat_group_bot.core.dispatcher import route
 from wechat_group_bot.core.keyword import in_cooldown
 from wechat_group_bot.core.ratelimit import RateLimiter
+from wechat_group_bot.core.trigger import is_stale
 from wechat_group_bot.models import NewMessage
 from wechat_group_bot.storage.db import Database
 
@@ -107,6 +108,11 @@ class Runner:
         return earlier[-self._cfg.context_messages:]
 
     def _handle_keyword(self, message: NewMessage, rule: KeywordRule, now: float) -> None:
+        if is_stale(message, now, self._cfg.max_question_age_minutes):
+            # 停机期间积压的旧消息即使命中规则也不回复：迟到的回复已经没有意义，
+            # 还会占用冷却和限流额度，挤掉紧随其后的新消息。命中记录也不写，避免堆积无用的数据
+            log.info("[runner] keyword_stale group_id=%s rule_id=%s", message.group_id, rule.id)
+            return
         if in_cooldown(self._db, message.group_id, rule, now):
             log.info("[runner] keyword_in_cooldown group_id=%s rule_id=%s", message.group_id, rule.id)
             return

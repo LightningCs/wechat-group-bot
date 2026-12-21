@@ -1,0 +1,60 @@
+import pytest
+
+from wechat_group_bot.storage.db import Database
+
+
+@pytest.fixture
+def db(tmp_path):
+    database = Database(str(tmp_path / "bot.db"))
+    yield database
+    database.close()
+
+
+def test_cursor_roundtrip(db):
+    assert db.get_cursor("1@chatroom") is None
+    db.set_cursor("1@chatroom", 10, now=1.0)
+    assert db.get_cursor("1@chatroom") == 10
+    db.set_cursor("1@chatroom", 11, now=2.0)
+    assert db.get_cursor("1@chatroom") == 11
+
+
+def test_qa_log_counts_only_answered(db):
+    db.add_qa("1@chatroom", "甲", "问题1", "回答1", 1, "answered", now=100)
+    db.add_qa("1@chatroom", "甲", "问题2", "", 1, "skipped_rate_limit", now=101)
+    assert db.count_answered_qa_since(0) == 1
+    assert db.count_answered_qa_since(101) == 0
+    rows = db.recent_qa(10)
+    assert [r["question"] for r in rows] == ["问题1"]
+
+
+def test_keyword_cooldown_uses_replied_hits_per_group(db):
+    hit = db.add_keyword_hit("1@chatroom", "r1", sort_seq=5, now=100)
+    assert db.last_keyword_reply_time("1@chatroom", "r1") is None
+    db.mark_keyword_replied(hit, now=120)
+    assert db.last_keyword_reply_time("1@chatroom", "r1") == 120
+    assert db.last_keyword_reply_time("2@chatroom", "r1") is None
+
+
+def test_style_versions_and_rollback(db):
+    assert db.active_style_version() == 0
+    assert db.get_style(0) is None
+    v1 = db.save_style('{"tone":"a"}', "原因1", now=1)
+    v2 = db.save_style('{"tone":"b"}', "原因2", now=2)
+    assert (v1, v2) == (1, 2)
+    db.set_style_version(1)
+    assert db.active_style_version() == 1
+    assert db.get_style(1) == ('{"tone":"a"}', "原因1")
+    db.prune_styles(1)
+    assert sorted(r["version"] for r in db.list_styles()) == [1, 2]
+
+
+def test_settings_chat_samples_and_prune(db):
+    db.set_setting("k", "v")
+    assert db.get_setting("k") == "v"
+    assert db.get_setting("missing", "默认") == "默认"
+    db.add_chat_sample("1@chatroom", "成员1", "旧消息", msg_time=1, now=1)
+    db.add_chat_sample("1@chatroom", "成员2", "新消息", msg_time=100, now=100)
+    assert [r["text"] for r in db.recent_chat_samples(10)] == ["旧消息", "新消息"]
+    assert db.count_chat_samples_since(50) == 1
+    db.prune(chat_days=0, hit_days=0, now=1000)
+    assert db.count_chat_samples_since(0) == 0

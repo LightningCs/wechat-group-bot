@@ -101,14 +101,14 @@ class AnswerService:
     def _send(self, group_id: str, text: str) -> str:
         """发送一条逻辑回复：等待随机间隔、复查免打扰、分段连续发送、计入限流。
 
-        返回 sent / quiet / send_failed。各分段不单独计数，整条回复只记一次。
+        返回 sent / quiet / send_failed。第一段发送成功就计入一次限流，后续分段不再重复记录。
         """
         self._sleep(self._limiter.wait_seconds())
         now = self._clock()
         if self._limiter.in_quiet_hours(now):
             log.info("[qa] skipped_quiet_before_send group_id=%s", group_id)
             return "quiet"
-        for segment in split_text(text, SEGMENT_CHARS):
+        for index, segment in enumerate(split_text(text, SEGMENT_CHARS)):
             try:
                 result = self._adapter.send_text(group_id, segment)
             except Exception as exc:
@@ -120,7 +120,10 @@ class AnswerService:
             if not result.ok:
                 log.error("[qa] send_failed group_id=%s error=%s", group_id, result.error)
                 return "send_failed"
-        self._limiter.record(group_id, now)
+            if index == 0:
+                # 第一段已经发到群里，这条回复就占了一次发送额度：后面的分段即使发送失败，
+                # 也不能当作「没发过」而不计数，否则紧接着的下一条回复会突破每分钟上限
+                self._limiter.record(group_id, now)
         return "sent"
 
     def _record(self, msg: NewMessage, question: str, answer: str, version: int, status: str) -> str:

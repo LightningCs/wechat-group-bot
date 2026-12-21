@@ -9,6 +9,9 @@ class FakeAdapter:
         self._messages: dict[str, list[NewMessage]] = {}
         self.sent: list[tuple[str, str]] = []
         self.send_should_fail = False
+        # 成功发送达到这个次数后，之后的发送一律失败（None 表示不限制）；用于模拟分段回复发到一半失败
+        self.fail_after_sends: int | None = None
+        self._ok_sends = 0
 
     def add(self, *messages: NewMessage) -> None:
         for m in messages:
@@ -28,6 +31,8 @@ class FakeAdapter:
 
     def send_text(self, group_id, text):
         self.sent.append((group_id, text))
-        if self.send_should_fail:
+        if (self.send_should_fail
+                or (self.fail_after_sends is not None and self._ok_sends >= self.fail_after_sends)):
             return SendResult(False, "模拟发送失败")
+        self._ok_sends += 1
         return SendResult(True)

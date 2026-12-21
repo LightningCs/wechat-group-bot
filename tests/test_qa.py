@@ -24,7 +24,8 @@ def env(tmp_path, db):
     llm = FakeLLM("这是回答")
     limiter = RateLimiter(cfg, randrange=lambda lo, hi: 0)
     service = AnswerService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None)
-    return SimpleNamespace(cfg=cfg, clock=clock, adapter=adapter, llm=llm, service=service, db=db)
+    return SimpleNamespace(cfg=cfg, clock=clock, adapter=adapter, llm=llm, service=service,
+                           limiter=limiter, db=db)
 
 
 def test_answer_is_sent_and_logged(env):
@@ -93,6 +94,15 @@ def test_long_reply_is_split_into_segments(env):
     # 回答先按 max_reply_chars 截断到 800 字，分成 500 + 300 两段
     assert [len(text) for _, text in env.adapter.sent] == [500, 300]
     assert env.adapter.sent[0][1].startswith("答")
+
+
+def test_partial_segment_failure_counts_once(env):
+    # 第一段已经发到群里，这条回复就占了一次限流额度；第二段失败只把状态记为 send_failed，不再补记
+    env.llm.replies = ["答" * 1200]
+    env.adapter.fail_after_sends = 1
+    assert env.service.answer(msg("@小助手 你好"), "你好", [], now=TEST_NOW) == SEND_FAILED
+    assert [len(text) for _, text in env.adapter.sent] == [500, 300]
+    assert len(env.limiter._recent("1@chatroom", TEST_NOW)) == 1
 
 
 def test_quiet_hours_rechecked_right_before_send(tmp_path, db):

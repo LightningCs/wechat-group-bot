@@ -25,6 +25,23 @@ def test_extract_question_ignores_self_and_system():
     assert extract_question(msg("随便聊聊"), "小助手", ()) is None
 
 
+def test_extract_question_mention_needs_separator_after_nickname():
+    # 昵称只是另一个更长昵称的开头时不能触发：否则群里 @ 别人的消息会被当成对本智能体的提问
+    assert extract_question(msg("@小助手2 在吗"), "小助手", ()) is None
+    assert extract_question(msg("大家好 @小助手2 在吗"), "小助手", ()) is None
+    assert extract_question(msg("@小助手在吗"), "小助手", ()) is None
+    # 昵称之后是结尾或常见分隔符（空格、微信的 U+2005、不换行空格、冒号、逗号）才算完整的 @
+    assert extract_question(msg("@小助手 在吗"), "小助手", ()) == "在吗"
+    assert extract_question(msg("@小助手\u2005在吗"), "小助手", ()) == "在吗"
+    assert extract_question(msg("@小助手\u00a0在吗"), "小助手", ()) == "在吗"
+    assert extract_question(msg("@小助手：在吗"), "小助手", ()) == "在吗"
+    assert extract_question(msg("@小助手，在吗"), "小助手", ()) == "在吗"
+    assert extract_question(msg("@小助手"), "小助手", ()) is None
+    # 反过来，长昵称的消息不会被短昵称截断；昵称里的正则特殊字符按字面匹配
+    assert extract_question(msg("@小助手2 在吗"), "小助手2", ()) == "在吗"
+    assert extract_question(msg("@小+助手 在吗"), "小+助手", ()) == "在吗"
+
+
 def test_is_stale():
     assert not is_stale(msg("x", msg_time=950), now=1000, max_age_minutes=10)
     assert is_stale(msg("x", msg_time=300), now=1000, max_age_minutes=10)

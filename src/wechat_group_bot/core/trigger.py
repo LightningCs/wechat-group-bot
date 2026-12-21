@@ -1,9 +1,12 @@
 """@ 与前缀触发判断、提问时效。"""
 from __future__ import annotations
 
+import re
+
 from wechat_group_bot.models import NewMessage
 
-# 微信在「@昵称」之后会跟一个特殊空格，这里连同常见分隔符一并去掉
+# 微信在「@昵称」之后会跟一个特殊空格，这里连同常见分隔符一并去掉；
+# 判断 @ 是否完整时也用同一组字符：昵称后面必须是结尾或其中一个分隔符
 _SEPARATORS = " \u2005\u00a0:：,，"
 
 
@@ -13,9 +16,11 @@ def extract_question(msg: NewMessage, nickname: str, prefixes: tuple[str, ...]) 
         return None
     text = msg.text.strip()
     question = None
-    token = f"@{nickname}"
-    if token in text:
-        question = text.replace(token, "", 1)
+    # @ 之后必须是完整的昵称，且昵称后面紧跟结尾或分隔符：
+    # 否则「@小助手2」会命中昵称「小助手」，把发给别人的消息当成对自己的提问
+    mention = re.search(rf"@{re.escape(nickname)}(?=$|[{re.escape(_SEPARATORS)}])", text)
+    if mention is not None:
+        question = text[:mention.start()] + text[mention.end():]
     else:
         for prefix in prefixes:
             if text.startswith(prefix):

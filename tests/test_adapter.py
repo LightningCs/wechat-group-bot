@@ -115,6 +115,54 @@ def test_recent_messages_marks_self_and_system(adapter):
     assert messages[0].is_system and not messages[0].is_self
 
 
+def _media_rows():
+    """按真实库的行格式模拟媒体消息：图片的 type 是「图片」；
+    文件与链接、卡片共用 type「文件/链接/卡片」，只能靠正文（appmsg XML）区分，文件名在 <title> 里。
+    """
+    file_xml = ('<appmsg appid="" sdkver="0"><title>周报 &amp; 总结.pdf</title><des></des><type>6</type>'
+                "<appattach><totallen>1024</totallen><fileext>pdf</fileext></appattach></appmsg>")
+    link_xml = "<appmsg><title>文章</title><type>5</type><url>https://example.com</url></appmsg>"
+    return [
+        {"sort_seq": 400, "sender_username": "wxid_b", "type": "图片", "create_time": 1004,
+         "content": "[图片]", "local_id": 7, "shard": "message_0"},
+        {"sort_seq": 401, "sender_username": "wxid_b", "type": "文件/链接/卡片", "create_time": 1005,
+         "content": f"wxid_b:\n{file_xml}", "local_id": 8, "shard": "message_0"},
+        {"sort_seq": 402, "sender_username": "wxid_b", "type": "文件/链接/卡片", "create_time": 1006,
+         "content": f"wxid_b:\n{link_xml}", "local_id": 9, "shard": "message_1"},
+        {"sort_seq": 403, "sender_username": "wxid_b", "type": "文本", "create_time": 1007,
+         "content": "wxid_b:\n@小助手 这是什么", "local_id": 10, "shard": "message_1"},
+        {"sort_seq": 404, "sender_username": "", "type": "系统消息", "create_time": 1008,
+         "content": "xxx 撤回了一条消息", "local_id": 11, "shard": "message_1"},
+    ]
+
+
+def test_image_and_file_rows_are_media_not_system(adapter):
+    # 图片与文件不再当作系统消息：下载附件要靠行标识（local_id、shard）回查，问答要靠类别找到附件
+    adapter._db.rows = _media_rows()
+    image, file, link, text, system = adapter.recent_messages("1@chatroom", 10)
+    assert (image.msg_type, image.is_system, image.text) == ("图片", False, "")
+    assert (image.local_id, image.shard) == (7, "message_0")
+    # 文件正文只保留文件名；XML 里的实体（&amp;）要还原成字符
+    assert (file.msg_type, file.is_system, file.text) == ("文件", False, "周报 & 总结.pdf")
+    assert (file.local_id, file.shard) == (8, "message_0")
+    assert (link.is_system, system.is_system) == (True, True)
+    assert (text.msg_type, text.is_system, text.text) == ("文本", False, "@小助手 这是什么")
+
+
+def test_file_row_is_recognized_without_a_title(adapter):
+    # 取不到文件名的文件仍是文件消息（正文为空）；库直接给出「文件」类型时同样按文件处理
+    adapter._db.rows = [
+        {"sort_seq": 1, "sender_username": "wxid_a", "type": "文件/链接/卡片", "create_time": 1001,
+         "content": "wxid_a:\n<appmsg><type>6</type></appmsg>", "local_id": 1, "shard": "message_0"},
+        {"sort_seq": 2, "sender_username": "wxid_a", "type": "文件", "create_time": 1002,
+         "content": "wxid_a:\n<appmsg><title>名单.txt</title><type>6</type></appmsg>",
+         "local_id": 2, "shard": "message_0"},
+    ]
+    untitled, named = adapter.recent_messages("1@chatroom", 10)
+    assert (untitled.msg_type, untitled.is_system, untitled.text) == ("文件", False, "")
+    assert (named.msg_type, named.is_system, named.text) == ("文件", False, "名单.txt")
+
+
 def test_send_failure_is_reported(adapter):
     def raise_error(text, who):
         raise RuntimeError("窗口未找到")

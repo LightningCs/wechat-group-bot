@@ -4,9 +4,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+# NewMessage.msg_type 的取值。接入层把库里的各种消息类型归一成这四类，核心模块只认这四个值
+TEXT_MSG = "文本"
+IMAGE_MSG = "图片"
+FILE_MSG = "文件"
+SYSTEM_MSG = "系统"
+
+
 @dataclass(frozen=True)
 class NewMessage:
-    """一条群消息。sort_seq 在同一群内单调递增，用作游标。"""
+    """一条群消息。sort_seq 在同一群内单调递增，用作游标。
+
+    local_id 与 shard 是这条消息在微信数据库里的行标识：下载图片、文件时要靠它们回查原消息。
+    msg_type 是消息类别（文本 / 图片 / 文件 / 系统）。
+    """
     group_id: str
     sort_seq: int
     sender_id: str
@@ -15,6 +26,9 @@ class NewMessage:
     is_system: bool
     text: str
     msg_time: int  # epoch 秒
+    local_id: int = 0
+    shard: str = ""
+    msg_type: str = TEXT_MSG
 
 
 @dataclass(frozen=True)

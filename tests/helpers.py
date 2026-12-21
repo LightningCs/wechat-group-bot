@@ -27,8 +27,10 @@ def write_config(tmp_path, **overrides):
 
 
 def msg(text, seq=1, sender="wxid_a", name="甲", group="1@chatroom",
-        is_self=False, is_system=False, msg_time=TEST_NOW - 10):
-    return NewMessage(group, seq, sender, name, is_self, is_system, text, msg_time)
+        is_self=False, is_system=False, msg_time=TEST_NOW - 10,
+        msg_type="文本", local_id=0, shard=""):
+    return NewMessage(group, seq, sender, name, is_self, is_system, text, msg_time,
+                      local_id, shard, msg_type)
 
 
 class FakeLLM:

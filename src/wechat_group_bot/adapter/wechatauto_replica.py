@@ -6,14 +6,23 @@
 from __future__ import annotations
 
 import logging
+import re
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from typing import Callable
 
-from wechat_group_bot.models import GroupInfo, NewMessage, SendResult
+from wechat_group_bot.models import (FILE_MSG, IMAGE_MSG, SYSTEM_MSG, TEXT_MSG, GroupInfo, NewMessage,
+                                     SendResult)
 
 log = logging.getLogger("wechat_group_bot.adapter")
 
-TEXT_TYPE = "文本"
+# 库把文件、链接、卡片、小程序等应用消息统一标成这个类型，单看类型分不出哪一个是文件
+APP_MSG_TYPE = "文件/链接/卡片"
+# appmsg 的 type 为 6 表示文件消息；库的下载接口也是按这个判据找文件的
+FILE_APPMSG_TYPE = "6"
+# 带 DOCTYPE / ENTITY 的 XML 不解析：正文来自群成员，实体展开可能耗尽内存
+_DOCTYPE_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)", re.IGNORECASE)
+
 # 批次上限切在一组重复 sort_seq 中间时，重新取整组所用的大上限
 TIE_OVERFETCH = 5000
 
@@ -44,6 +53,42 @@ def list_detected_accounts() -> list[dict]:
 
 class DuplicateGroupNameError(Exception):
     """目标群与另一个群同名：库按名称打开会话，无法保证发到的是目标群。"""
+
+
+def _file_appmsg_title(text: str) -> str | None:
+    """文件消息返回 XML 中 <title> 里的文件名（没有 title 时为空串），不是文件消息返回 None。"""
+    if "<appmsg" not in text or _DOCTYPE_RE.search(text):
+        return None
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return None
+    # appmsg 是应用消息的最外层元素（个别情况下外面还包一层 msg）；与库的下载接口一样只认这一层
+    appmsg = root if root.tag == "appmsg" else root.find("appmsg")
+    kind = appmsg.find("type") if appmsg is not None else None
+    if kind is None or (kind.text or "").strip() != FILE_APPMSG_TYPE:
+        return None
+    title = appmsg.find("title")
+    return (title.text or "").strip() if title is not None else ""
+
+
+def _classify(row_type: str, text: str) -> tuple[str, str]:
+    """把库给出的消息类型归一成四类，返回 (类别, 正文)。
+
+    图片与文件不再是系统消息：提问时要在上下文里找到它们，把附件交给模型。
+    图片正文只是库生成的占位符，没有含义，置空；文件的正文只保留文件名。
+    """
+    if row_type == TEXT_MSG:
+        return TEXT_MSG, text
+    if row_type == IMAGE_MSG:
+        return IMAGE_MSG, ""
+    if row_type == FILE_MSG:
+        return FILE_MSG, _file_appmsg_title(text) or ""
+    if row_type == APP_MSG_TYPE:
+        title = _file_appmsg_title(text)
+        if title is not None:
+            return FILE_MSG, title
+    return SYSTEM_MSG, text
 
 
 def _extract_account_wxid(pid: int) -> str:
@@ -272,15 +317,19 @@ class WechatautoReplicaAdapter:
             head, body = content.split(":\n", 1)
             if head and " " not in head:
                 sender, text = head, body
+        msg_type, text = _classify(str(row.get("type") or ""), text)
         return NewMessage(
             group_id=group_id,
             sort_seq=int(row["sort_seq"]),
             sender_id=sender,
             sender_name=self._name_of(sender) if sender else "",
             is_self=bool(sender) and sender == self._self_id,
-            is_system=str(row.get("type") or "") != TEXT_TYPE,
+            is_system=msg_type == SYSTEM_MSG,
             text=text,
             msg_time=int(row.get("create_time") or 0),
+            local_id=int(row.get("local_id") or 0),
+            shard=str(row.get("shard") or ""),
+            msg_type=msg_type,
         )
 
     def _name_of(self, sender_id: str) -> str:

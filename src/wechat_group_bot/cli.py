@@ -48,7 +48,8 @@ def cmd_run(args) -> int:
     qa = AnswerService(db, adapter, llm, cfg, limiter)
     evolver = Evolver(db, llm, cfg)
     try:
-        Runner(cfg, db, adapter, qa, evolver).run_forever()
+        # 限流器与 AnswerService 共用同一个实例：启动时恢复的限流计数才会作用到实际发送上
+        Runner(cfg, db, adapter, qa, evolver, limiter).run_forever()
     except KeyboardInterrupt:
         log.info("[cli] stopped")
     finally:

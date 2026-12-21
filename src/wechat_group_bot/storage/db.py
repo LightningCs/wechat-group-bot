@@ -134,6 +134,26 @@ class Database:
         ).fetchone()
         return float(row[0]) if row and row[0] is not None else None
 
+    # ---- 限流状态恢复 ----
+    def recent_send_times(self, since: float) -> list[tuple[str, float]]:
+        """自 since 起每个群实际发出回复的时间 (group_id, 时间)，按时间升序；用于重启后恢复限流计数。
+
+        问答取 status='answered' 的记录，关键词取已回复（replied=1）的命中，两者都只在发送成功后才写入。
+        写入时间比限流器记下的发送时刻略晚（相差一次发送的耗时），恢复出的限流窗口因此最多短几秒。
+        """
+        rows = self._conn.execute(
+            """
+            SELECT group_id, created_at AS sent_at FROM qa_log
+             WHERE status = 'answered' AND created_at >= ?
+            UNION ALL
+            SELECT group_id, replied_at FROM keyword_hit
+             WHERE replied = 1 AND replied_at >= ?
+            ORDER BY sent_at
+            """,
+            (since, since),
+        ).fetchall()
+        return [(str(row[0]), float(row[1])) for row in rows]
+
     # ---- 风格档案 ----
     def get_setting(self, key: str, default: str | None = None) -> str | None:
         row = self._conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()

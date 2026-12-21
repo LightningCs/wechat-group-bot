@@ -39,7 +39,8 @@ def make_env(tmp_path, db, keywords=KEYWORD_RULES, adapter=None, **overrides):
     limiter = RateLimiter(cfg, randrange=lambda lo, hi: 0)
     qa = AnswerService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None)
     evolver = RecordingEvolver(db, llm, cfg)
-    runner = Runner(cfg, db, adapter, qa, evolver, clock=lambda: clock[0], sleep=lambda s: None)
+    runner = Runner(cfg, db, adapter, qa, evolver, limiter,
+                    clock=lambda: clock[0], sleep=lambda s: None)
     return SimpleNamespace(cfg=cfg, clock=clock, adapter=adapter, llm=llm, qa=qa,
                            evolver=evolver, runner=runner, db=db)
 
@@ -56,6 +57,15 @@ def test_first_run_skips_history_and_cursor_advances(tmp_path, db):
     assert len(env.adapter.sent) == 1
     assert env.runner.tick() == 0
     assert len(env.adapter.sent) == 1
+
+
+def test_startup_restores_rate_limit_state(tmp_path, db):
+    # 重启后每分钟/每小时上限照常生效：最近一小时内发过的回复要从发送记录里恢复成限流计数
+    db.add_qa("1@chatroom", "甲", "问", "答", 0, "answered", now=TEST_NOW - 10)
+    env = make_env(tmp_path, db)
+    env.runner.startup()
+    assert env.qa.check_rate_limit("1@chatroom", TEST_NOW) == (False, "per_minute")
+    assert env.qa.check_rate_limit("2@chatroom", TEST_NOW) == (True, "")
 
 
 def test_messages_beyond_batch_size_are_read_next_tick(tmp_path, db):

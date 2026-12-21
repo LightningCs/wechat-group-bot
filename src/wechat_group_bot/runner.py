@@ -15,6 +15,7 @@ from wechat_group_bot.agent.qa import AnswerService
 from wechat_group_bot.config import Config, KeywordRule
 from wechat_group_bot.core.dispatcher import route
 from wechat_group_bot.core.keyword import in_cooldown
+from wechat_group_bot.core.ratelimit import RateLimiter
 from wechat_group_bot.models import NewMessage
 from wechat_group_bot.storage.db import Database
 
@@ -23,19 +24,21 @@ log = logging.getLogger("wechat_group_bot.runner")
 
 class Runner:
     def __init__(self, cfg: Config, db: Database, adapter: WeChatAdapter, qa: AnswerService,
-                 evolver: Evolver, clock: Callable[[], float] = time.time,
+                 evolver: Evolver, limiter: RateLimiter, clock: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] = time.sleep):
         self._cfg = cfg
         self._db = db
         self._adapter = adapter
         self._qa = qa
         self._evolver = evolver
+        self._limiter = limiter
         self._clock = clock
         self._sleep = sleep
 
     def startup(self) -> None:
-        """首次启动时以每个群当前最新的消息为起点，不处理历史消息。"""
+        """启动时恢复重启前的限流计数，并以每个群当前最新的消息为起点，不处理历史消息。"""
         now = self._clock()
+        self._limiter.restore(self._db, now)
         for group_id in self._cfg.groups:
             if self._db.get_cursor(group_id) is None:
                 latest = self._adapter.recent_messages(group_id, 1)

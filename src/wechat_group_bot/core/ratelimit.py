@@ -5,12 +5,16 @@
 """
 from __future__ import annotations
 
+import logging
 import random
 from collections import defaultdict, deque
 from datetime import datetime
 from typing import Callable
 
 from wechat_group_bot.config import Config
+from wechat_group_bot.storage.db import Database
+
+log = logging.getLogger("wechat_group_bot.ratelimit")
 
 
 class RateLimiter:
@@ -41,6 +45,16 @@ class RateLimiter:
 
     def record(self, group_id: str, now: float) -> None:
         self._recent(group_id, now).append(now)
+
+    def restore(self, db: Database, now: float) -> None:
+        """用数据库里最近一小时的发送记录重建各群的限流计数（进程启动时调用一次）。
+
+        限流计数只保存在内存里，不恢复的话每次重启都会清零，等于重启一次就多出一轮发送额度。
+        """
+        records = db.recent_send_times(now - 3600)
+        for group_id, sent_at in records:
+            self._sent[group_id].append(sent_at)
+        log.info("[ratelimit] restored groups=%s records=%s", len(self._sent), len(records))
 
     def wait_seconds(self) -> int:
         return self._randrange(*self._cfg.min_interval_seconds)

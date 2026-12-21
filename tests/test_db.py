@@ -23,6 +23,20 @@ def test_keyword_cooldown_uses_replied_hits_per_group(db):
     assert db.last_keyword_reply_time("2@chatroom", "r1") is None
 
 
+def test_recent_send_times_unions_qa_and_keyword_replies(db):
+    # 只统计真正发出去的回复：问答取 answered 记录、关键词取已回复的命中；没发出去的和窗口之外的不算
+    db.add_qa("1@chatroom", "甲", "问", "答", 0, "answered", now=100)
+    db.add_qa("1@chatroom", "甲", "问", "", 0, "send_failed", now=101)
+    db.add_qa("1@chatroom", "甲", "问", "", 0, "skipped_rate_limit", now=102)
+    db.add_qa("2@chatroom", "甲", "旧问", "旧答", 0, "answered", now=50)
+    replied = db.add_keyword_hit("2@chatroom", "r1", sort_seq=5, now=103)
+    db.mark_keyword_replied(replied, now=104)
+    old_replied = db.add_keyword_hit("2@chatroom", "r1", sort_seq=6, now=40)
+    db.mark_keyword_replied(old_replied, now=45)
+    db.add_keyword_hit("2@chatroom", "r1", sort_seq=7, now=105)  # 命中但未回复
+    assert db.recent_send_times(60) == [("1@chatroom", 100.0), ("2@chatroom", 104.0)]
+
+
 def test_style_versions_and_rollback(db):
     assert db.active_style_version() == 0
     assert db.get_style(0) is None

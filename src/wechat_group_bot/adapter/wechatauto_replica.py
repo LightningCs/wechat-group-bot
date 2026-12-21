@@ -13,6 +13,8 @@ from wechat_group_bot.models import GroupInfo, NewMessage, SendResult
 log = logging.getLogger("wechat_group_bot.adapter")
 
 TEXT_TYPE = "文本"
+# 批次上限切在一组重复 sort_seq 中间时，重新取整组所用的大上限
+TIE_OVERFETCH = 5000
 
 
 def _load_quick_send() -> Callable[[str, str], object]:
@@ -35,9 +37,25 @@ class WechatautoReplicaAdapter:
         return [GroupInfo(str(g["username"]), str(g.get("name") or g["username"])) for g in groups]
 
     def messages_after(self, group_id: str, after_sort_seq: int, limit: int) -> list[NewMessage]:
-        rows = self._ensure().get_new_messages(group_id, since_seq=after_sort_seq, limit=limit)
-        # 不依赖库的返回顺序，统一按 sort_seq 升序
-        return [self._to_message(group_id, row) for row in sorted(rows, key=lambda r: int(r["sort_seq"]))]
+        db = self._ensure()
+        # 多取的一行只用来探测批次边界，不返回给调用方
+        rows = sorted(db.get_new_messages(group_id, since_seq=after_sort_seq, limit=limit + 1),
+                      key=lambda r: int(r["sort_seq"]))
+        if len(rows) > limit and int(rows[limit]["sort_seq"]) == int(rows[limit - 1]["sort_seq"]):
+            # 库里的 sort_seq 可能重复，而游标按「sort_seq > 上次值」取新消息：
+            # 若上限恰好切在一组重复值中间，剩下的同号消息之后永远取不到。
+            # 所以把整组重复值一次取回，排在后面的行留给下一次调用。
+            boundary = int(rows[limit - 1]["sort_seq"])
+            rows = [r for r in db.get_new_messages(group_id, since_seq=after_sort_seq, limit=TIE_OVERFETCH)
+                    if int(r["sort_seq"]) <= boundary]
+            rows.sort(key=lambda r: int(r["sort_seq"]))
+            if len(rows) == TIE_OVERFETCH:
+                # 一组重复值就超过了单次取回的上限，说明仍在中间被切开；正常群聊不会出现，留日志便于排查
+                log.warning("[adapter] tie_group_overfetch_exceeded group_id=%s sort_seq=%s",
+                            group_id, boundary)
+        else:
+            rows = rows[:limit]
+        return [self._to_message(group_id, row) for row in rows]
 
     def recent_messages(self, group_id: str, limit: int) -> list[NewMessage]:
         rows = self._ensure().get_messages(group_id, limit=limit)

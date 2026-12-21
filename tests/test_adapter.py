@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from wechat_group_bot.adapter.wechatauto_replica import WechatautoReplicaAdapter
+from wechat_group_bot.adapter.wechatauto_replica import TIE_OVERFETCH, WechatautoReplicaAdapter
 from wechat_group_bot.models import GroupInfo
 
 
@@ -11,6 +11,8 @@ class FakeRawDb:
     """模拟 wechatauto-replica 的 WeChatDB：只提供接入层用到的方法。"""
 
     def __init__(self):
+        # 记录每次取新消息时的 (since_seq, limit)，用来断言接入层实际向库要了多少行
+        self.new_message_queries: list[tuple[int, int]] = []
         self.rows = [
             {"sort_seq": 300, "sender_username": "wxid_b", "type": "文本", "create_time": 1003,
              "content": "wxid_b:\n@小助手 你好"},
@@ -30,6 +32,7 @@ class FakeRawDb:
 
     def get_new_messages(self, user, since_seq=0, limit=200):
         # 与真实库一致：按 sort_seq 升序返回
+        self.new_message_queries.append((since_seq, limit))
         rows = sorted((r for r in self.rows if r["sort_seq"] > since_seq), key=lambda r: r["sort_seq"])
         return rows[:limit]
 
@@ -57,6 +60,41 @@ def test_messages_after_parses_group_content(adapter):
     assert [m.sort_seq for m in messages] == [200, 300]
     assert (messages[0].sender_id, messages[0].sender_name, messages[0].text) == ("wxid_a", "甲", "大家好")
     assert (messages[1].sender_id, messages[1].sender_name, messages[1].text) == ("wxid_b", "乙", "@小助手 你好")
+
+
+def _raw_db_with(*sort_seqs):
+    """按给定的 sort_seq 生成群消息行，用来模拟库里 sort_seq 重复（同一序号多条消息）的情况。"""
+    raw = FakeRawDb()
+    raw.rows = [
+        {"sort_seq": seq, "sender_username": "wxid_a", "type": "文本", "create_time": 1000 + seq,
+         "content": f"wxid_a:\n消息{seq}"}
+        for seq in sort_seqs
+    ]
+    return raw
+
+
+def test_messages_after_keeps_whole_tie_group_at_batch_boundary():
+    # 库里的 sort_seq 可能重复；批次上限恰好切在一组重复值中间时，剩下的同号消息
+    # 用「sort_seq > 游标」永远取不到。接入层应把整组重复值一次返回，后面的留给下一次调用。
+    adapter = WechatautoReplicaAdapter()
+    adapter._db = _raw_db_with(1, 2, 2, 3)
+    assert [m.sort_seq for m in adapter.messages_after("1@chatroom", 0, 2)] == [1, 2, 2]
+    # 第一次多取一行只为探测边界；发现切在重复值中间后，才用大上限重新取整组
+    assert adapter._db.new_message_queries == [(0, 3), (0, TIE_OVERFETCH)]
+    # 游标推进到 2 之后，下一批从 3 开始，没有消息丢失
+    assert [m.sort_seq for m in adapter.messages_after("1@chatroom", 2, 2)] == [3]
+
+
+def test_messages_after_returns_exactly_limit_without_boundary_tie():
+    adapter = WechatautoReplicaAdapter()
+    adapter._db = _raw_db_with(1, 2, 3, 4)
+    # 边界两侧 sort_seq 不同：多取的那一行只用于探测，不返回
+    assert [m.sort_seq for m in adapter.messages_after("1@chatroom", 0, 2)] == [1, 2]
+    assert adapter._db.new_message_queries == [(0, 3)]
+    # 重复值整组落在批次内部、上限没有切到它时，同样只返回 limit 条且不重新取
+    adapter._db = _raw_db_with(1, 2, 2, 3, 4)
+    assert [m.sort_seq for m in adapter.messages_after("1@chatroom", 0, 3)] == [1, 2, 2]
+    assert adapter._db.new_message_queries == [(0, 4)]
 
 
 def test_recent_messages_marks_self_and_system(adapter):

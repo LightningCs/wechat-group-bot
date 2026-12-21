@@ -48,6 +48,7 @@
 
 **Files:**
 - Create: `pyproject.toml`, `.gitignore`, `config.example.yaml`, `src/wechat_group_bot/__init__.py`, `tests/__init__.py`
+- Generate: `.python-version`（由 `uv python pin 3.12` 生成）
 
 - [ ] **Step 1: 创建 `pyproject.toml`**
 
@@ -140,6 +141,8 @@ log:
 
 - [ ] **Step 5: 初始化环境并验证**
 
+Run: `uv python pin 3.12`
+Expected: 生成 `.python-version`。依赖库 `wechatauto-replica` 只在 Python 3.12 上做过验证，固定解释器版本可避免 uv 自动选用更新的 Python。
 Run: `uv sync`
 Expected: 生成 `.venv` 并安装依赖，无报错。
 Run: `uv run python -c "import wechat_group_bot, wechatauto; print('ok')"`
@@ -148,7 +151,7 @@ Expected: 输出 `ok`。
 - [ ] **Step 6: Commit**
 
 ```bash
-git add pyproject.toml uv.lock .gitignore config.example.yaml src tests
+git add pyproject.toml uv.lock .python-version .gitignore config.example.yaml src tests
 git commit -m "chore: 项目骨架与依赖"
 ```
 

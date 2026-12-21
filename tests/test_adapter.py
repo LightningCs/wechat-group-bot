@@ -1,4 +1,5 @@
 import logging
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -49,6 +50,15 @@ def adapter():
     instance._db = FakeRawDb()
     instance._self_id = "wxid_me"
     return instance
+
+
+class ClosedRawDb(FakeRawDb):
+    """连接已失效的库：任何查询都像 sqlite 连接被关闭后一样报错。"""
+
+    def _raise_closed(self, *args, **kwargs):
+        raise sqlite3.OperationalError("closed")
+
+    get_groups = get_messages = get_new_messages = _raise_closed
 
 
 def test_list_groups(adapter):
@@ -133,3 +143,47 @@ def test_nickname_lookup_failure_degrades_with_warning(adapter, caplog):
         message = adapter.recent_messages("1@chatroom", 1)[0]
     assert message.sender_id == "wxid_b" and message.sender_name == ""
     assert "nickname_lookup_failed" in caplog.text
+
+
+@pytest.mark.parametrize("call", [
+    lambda a: a.list_groups(),
+    lambda a: a.messages_after("1@chatroom", 0, 5),
+    lambda a: a.recent_messages("1@chatroom", 5),
+])
+def test_db_failure_clears_cached_connection(adapter, call):
+    # 连接失效后必须清掉缓存的连接（以及由它推出的自身账号、昵称表），否则之后的每次调用都复用坏连接
+    adapter._db = ClosedRawDb()
+    with pytest.raises(sqlite3.OperationalError, match="closed"):
+        call(adapter)
+    assert adapter._db is None and adapter._self_id == "" and adapter._names == {}
+
+
+def test_db_failure_clears_cached_connection_then_reconnects(monkeypatch):
+    class ClosedRawDbOnce(FakeRawDb):
+        def get_new_messages(self, user, since_seq=0, limit=200):
+            raise sqlite3.OperationalError("closed")
+
+    created = []
+
+    def fake_wechat_db():
+        # 第一次连接拿到的是失效的库，之后恢复正常：验证清空缓存后确实会重新连接
+        created.append(1)
+        return ClosedRawDbOnce() if len(created) == 1 else FakeRawDb()
+
+    monkeypatch.setattr("wechatauto.WeChatDB", fake_wechat_db)
+    adapter = WechatautoReplicaAdapter()
+    with pytest.raises(sqlite3.OperationalError, match="closed"):
+        adapter.messages_after("1@chatroom", 0, 10)
+    assert adapter._db is None
+    assert [m.sort_seq for m in adapter.messages_after("1@chatroom", 0, 10)] == [50, 100, 200, 300]
+    assert len(created) == 2
+
+
+def test_send_reports_db_failure_without_falling_back_to_group_id(adapter):
+    # 解析群名时数据库故障：不能退回用群 ID 盲发（库按名称搜索会话，可能发到错误的会话），直接报告失败
+    adapter._db = ClosedRawDb()
+    sent_to = []
+    adapter._quick_send = lambda text, who: sent_to.append(who) or SimpleNamespace(is_success=True)
+    result = adapter.send_text("1@chatroom", "hi")
+    assert not result.ok and "closed" in result.error
+    assert sent_to == [] and adapter._db is None

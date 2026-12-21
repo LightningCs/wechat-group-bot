@@ -47,18 +47,27 @@ class Runner:
         """处理一轮新消息，返回本轮处理的消息条数。"""
         handled = 0
         for group_id in self._cfg.groups:
-            cursor = self._db.get_cursor(group_id) or 0
-            messages = self._adapter.messages_after(group_id, cursor, self._cfg.poll_batch_size)
-            for message in messages:
-                try:
-                    self._handle(message, self._clock())
-                except Exception:
-                    # 单条消息处理出错不能卡住整个群：记录后照常推进游标（每条消息最多处理一次）
-                    log.exception("[runner] handle_failed group_id=%s sort_seq=%s",
-                                  group_id, message.sort_seq)
-                self._db.set_cursor(group_id, message.sort_seq, self._clock())
-                handled += 1
+            try:
+                handled += self._poll_group(group_id)
+            except Exception:
+                # 单个群的轮询出错（如数据库故障）不能拖住其他群：记录完整堆栈后继续处理下一个群
+                log.exception("[runner] poll_failed group_id=%s", group_id)
         self._maybe_evolve(self._clock())
+        return handled
+
+    def _poll_group(self, group_id: str) -> int:
+        """处理一个群自上次游标以来的新消息，返回处理条数。"""
+        cursor = self._db.get_cursor(group_id) or 0
+        handled = 0
+        for message in self._adapter.messages_after(group_id, cursor, self._cfg.poll_batch_size):
+            try:
+                self._handle(message, self._clock())
+            except Exception:
+                # 单条消息处理出错不能卡住整个群：记录后照常推进游标（每条消息最多处理一次）
+                log.exception("[runner] handle_failed group_id=%s sort_seq=%s",
+                              group_id, message.sort_seq)
+            self._db.set_cursor(group_id, message.sort_seq, self._clock())
+            handled += 1
         return handled
 
     def run_forever(self) -> None:

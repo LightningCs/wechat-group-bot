@@ -1,3 +1,4 @@
+import logging
 from types import SimpleNamespace
 
 from tests.helpers import TEST_NOW, FakeLLM, msg, write_config
@@ -30,10 +31,10 @@ class RecordingEvolver(Evolver):
         return super().run(now)
 
 
-def make_env(tmp_path, db, keywords=KEYWORD_RULES, **overrides):
+def make_env(tmp_path, db, keywords=KEYWORD_RULES, adapter=None, **overrides):
     cfg = write_config(tmp_path, keywords=keywords, **overrides)
     clock = [TEST_NOW]
-    adapter = FakeAdapter()
+    adapter = adapter or FakeAdapter()
     llm = FakeLLM("回答")
     limiter = RateLimiter(cfg, randrange=lambda lo, hi: 0)
     qa = AnswerService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None)
@@ -131,3 +132,23 @@ def test_failing_message_does_not_stall_the_loop(tmp_path, db):
     assert db.get_cursor("1@chatroom") == 2
     assert db.count_chat_samples_since(0) == 1
     assert env.runner.tick() == 0
+
+
+def test_failing_group_does_not_block_other_groups(tmp_path, db, caplog):
+    # 某个群轮询出错（如数据库故障）时，其余群照常处理，进化检查也照常执行
+    class FlakyAdapter(FakeAdapter):
+        def messages_after(self, group_id, after_sort_seq, limit):
+            if group_id == "1@chatroom":
+                raise RuntimeError("数据库已关闭")
+            return super().messages_after(group_id, after_sort_seq, limit)
+
+    env = make_env(tmp_path, db, groups=["1@chatroom", "2@chatroom"], adapter=FlakyAdapter())
+    env.runner.startup()
+    env.adapter.add(msg("@小助手 你好", group="2@chatroom"))
+    evolve_checks = []
+    env.evolver.should_run = lambda now: evolve_checks.append(now) or (False, "")
+    with caplog.at_level(logging.ERROR, logger="wechat_group_bot.runner"):
+        assert env.runner.tick() == 1
+    assert env.adapter.sent == [("2@chatroom", "@甲 回答")]
+    assert "[runner] poll_failed group_id=1@chatroom" in caplog.text
+    assert evolve_checks == [env.clock[0]]

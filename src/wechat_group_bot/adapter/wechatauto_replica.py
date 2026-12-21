@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from typing import Callable
 
 from wechat_group_bot.models import GroupInfo, NewMessage, SendResult
@@ -33,39 +34,44 @@ class WechatautoReplicaAdapter:
 
     # ---- WeChatAdapter 接口 ----
     def list_groups(self) -> list[GroupInfo]:
-        groups = self._ensure().get_groups()
+        with self._connection() as db:
+            groups = db.get_groups()
         return [GroupInfo(str(g["username"]), str(g.get("name") or g["username"])) for g in groups]
 
     def messages_after(self, group_id: str, after_sort_seq: int, limit: int) -> list[NewMessage]:
-        db = self._ensure()
-        # 多取的一行只用来探测批次边界，不返回给调用方
-        rows = sorted(db.get_new_messages(group_id, since_seq=after_sort_seq, limit=limit + 1),
-                      key=lambda r: int(r["sort_seq"]))
-        if len(rows) > limit and int(rows[limit]["sort_seq"]) == int(rows[limit - 1]["sort_seq"]):
-            # 库里的 sort_seq 可能重复，而游标按「sort_seq > 上次值」取新消息：
-            # 若上限恰好切在一组重复值中间，剩下的同号消息之后永远取不到。
-            # 所以把整组重复值一次取回，排在后面的行留给下一次调用。
-            boundary = int(rows[limit - 1]["sort_seq"])
-            rows = [r for r in db.get_new_messages(group_id, since_seq=after_sort_seq, limit=TIE_OVERFETCH)
-                    if int(r["sort_seq"]) <= boundary]
-            rows.sort(key=lambda r: int(r["sort_seq"]))
-            if len(rows) == TIE_OVERFETCH:
-                # 一组重复值就超过了单次取回的上限，说明仍在中间被切开；正常群聊不会出现，留日志便于排查
-                log.warning("[adapter] tie_group_overfetch_exceeded group_id=%s sort_seq=%s",
-                            group_id, boundary)
-        else:
-            rows = rows[:limit]
+        with self._connection() as db:
+            # 多取的一行只用来探测批次边界，不返回给调用方
+            rows = sorted(db.get_new_messages(group_id, since_seq=after_sort_seq, limit=limit + 1),
+                          key=lambda r: int(r["sort_seq"]))
+            if len(rows) > limit and int(rows[limit]["sort_seq"]) == int(rows[limit - 1]["sort_seq"]):
+                # 库里的 sort_seq 可能重复，而游标按「sort_seq > 上次值」取新消息：
+                # 若上限恰好切在一组重复值中间，剩下的同号消息之后永远取不到。
+                # 所以把整组重复值一次取回，排在后面的行留给下一次调用。
+                boundary = int(rows[limit - 1]["sort_seq"])
+                rows = [r for r in db.get_new_messages(group_id, since_seq=after_sort_seq,
+                                                        limit=TIE_OVERFETCH)
+                        if int(r["sort_seq"]) <= boundary]
+                rows.sort(key=lambda r: int(r["sort_seq"]))
+                if len(rows) == TIE_OVERFETCH:
+                    # 一组重复值就超过了单次取回的上限，说明仍在中间被切开；正常群聊不会出现，留日志便于排查
+                    log.warning("[adapter] tie_group_overfetch_exceeded group_id=%s sort_seq=%s",
+                                group_id, boundary)
+            else:
+                rows = rows[:limit]
         return [self._to_message(group_id, row) for row in rows]
 
     def recent_messages(self, group_id: str, limit: int) -> list[NewMessage]:
-        rows = self._ensure().get_messages(group_id, limit=limit)
+        with self._connection() as db:
+            rows = db.get_messages(group_id, limit=limit)
         return [self._to_message(group_id, row) for row in reversed(rows)]
 
     def send_text(self, group_id: str, text: str) -> SendResult:
         quick_send = self._quick_send or _load_quick_send()
-        # 库按会话名称打开聊天窗口，群 ID 未必能直接被识别：先解析成群名，解析不到时再用群 ID
-        target = self._group_name(group_id)
         try:
+            # 库按会话名称打开聊天窗口，群 ID 未必能直接被识别：先解析成群名，解析不到时再用群 ID。
+            # 解析群名时若数据库故障，不会退回群 ID 盲发（库按名称搜索会话，可能发到错误的会话），
+            # 而是与发送阶段的异常一样作为发送失败返回；连接缓存已在 list_groups 里清空
+            target = self._group_name(group_id)
             response = quick_send(text, target)
         except Exception as exc:
             log.error("[adapter] send_failed group_id=%s error=%s: %s", group_id, type(exc).__name__, exc)
@@ -83,12 +89,15 @@ class WechatautoReplicaAdapter:
         return SendResult(ok, "" if ok else str(detail or response))
 
     def _group_name(self, group_id: str) -> str:
-        try:
-            for group in self.list_groups():
-                if group.group_id == group_id:
-                    return group.name
-        except Exception as exc:
-            log.warning("[adapter] group_name_lookup_failed group_id=%s error=%s", group_id, exc)
+        """把群 ID 解析成库打开会话时使用的群名。
+
+        群列表里找不到这个群时退回群 ID；数据库故障时异常原样抛出（连接缓存已在 list_groups 里清空），
+        由 send_text 报告失败，而不是在出错时盲目退回群 ID。
+        """
+        for group in self.list_groups():
+            if group.group_id == group_id:
+                return group.name
+        log.warning("[adapter] group_name_missing group_id=%s", group_id)
         return group_id
 
     def check(self) -> tuple[bool, str]:
@@ -104,10 +113,31 @@ class WechatautoReplicaAdapter:
         if self._db is None:
             from wechatauto import WeChatDB
 
-            self._db = WeChatDB(account=self._account) if self._account else WeChatDB()
-            self._self_id = str(self._db.get_self_info().get("username") or "")
+            db = WeChatDB(account=self._account) if self._account else WeChatDB()
+            # 全部成功后才写入缓存，中途失败不会留下半初始化的连接
+            self_id = str(db.get_self_info().get("username") or "")
+            self._db, self._self_id = db, self_id
             log.info("[adapter] connected account=%s", self._self_id)
         return self._db
+
+    @contextmanager
+    def _connection(self):
+        """借用数据库连接；借用期间抛出的任何异常都先清空缓存再原样抛出。
+
+        连接失效（如微信重启后数据库文件被替换）时，缓存的连接会一直报错，
+        由它推出的自身账号、昵称表也不再可信；清空后下一次调用会重新连接。
+        """
+        try:
+            yield self._ensure()
+        except Exception:
+            self._reset()
+            raise
+
+    def _reset(self) -> None:
+        """丢弃数据库连接，以及由这个连接推出的自身账号与昵称表。"""
+        self._db = None
+        self._self_id = ""
+        self._names = {}
 
     def _to_message(self, group_id: str, row: dict) -> NewMessage:
         content = str(row.get("content") or "")

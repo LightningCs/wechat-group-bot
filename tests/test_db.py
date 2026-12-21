@@ -1,15 +1,3 @@
-import pytest
-
-from wechat_group_bot.storage.db import Database
-
-
-@pytest.fixture
-def db(tmp_path):
-    database = Database(str(tmp_path / "bot.db"))
-    yield database
-    database.close()
-
-
 def test_cursor_roundtrip(db):
     assert db.get_cursor("1@chatroom") is None
     db.set_cursor("1@chatroom", 10, now=1.0)

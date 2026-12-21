@@ -1,0 +1,60 @@
+from tests.helpers import msg, write_config
+from wechat_group_bot.config import KeywordRule
+from wechat_group_bot.core.dispatcher import route
+from wechat_group_bot.core.keyword import in_cooldown, match_rule
+from wechat_group_bot.core.trigger import extract_question, is_stale
+
+RULES = [
+    {"id": "r1", "match": {"type": "contains", "pattern": "加班"}, "groups": ["2@chatroom"],
+     "reply": {"type": "text", "text": "A"}},
+    {"id": "r2", "match": {"type": "regex", "pattern": "紧急|故障"}, "groups": ["all"],
+     "reply": {"type": "text", "text": "B"}},
+]
+
+
+def test_extract_question_by_mention_and_prefix():
+    assert extract_question(msg("@小助手 你是谁"), "小助手", ()) == "你是谁"
+    assert extract_question(msg("问 今天几号"), "小助手", ("问 ",)) == "今天几号"
+    assert extract_question(msg("@小助手"), "小助手", ()) is None
+    assert extract_question(msg("@小助手\u2005你好"), "小助手", ()) == "你好"
+
+
+def test_extract_question_ignores_self_and_system():
+    assert extract_question(msg("@小助手 你好", is_self=True), "小助手", ()) is None
+    assert extract_question(msg("@小助手 你好", is_system=True), "小助手", ()) is None
+    assert extract_question(msg("随便聊聊"), "小助手", ()) is None
+
+
+def test_is_stale():
+    assert not is_stale(msg("x", msg_time=950), now=1000, max_age_minutes=10)
+    assert is_stale(msg("x", msg_time=300), now=1000, max_age_minutes=10)
+
+
+def test_match_rule_first_hit_and_group_scope(tmp_path):
+    cfg = write_config(tmp_path, keywords=RULES)
+    assert match_rule(msg("今晚加班吗"), cfg.keywords, "1@chatroom") is None
+    assert match_rule(msg("服务器故障"), cfg.keywords, "1@chatroom").id == "r2"
+    assert match_rule(msg("加班 服务器故障"), cfg.keywords, "1@chatroom").id == "r2"
+    assert match_rule(msg("加班", group="2@chatroom"), cfg.keywords, "2@chatroom").id == "r1"
+    assert match_rule(msg("服务器故障", is_self=True), cfg.keywords, "1@chatroom") is None
+
+
+def test_route(tmp_path):
+    cfg = write_config(tmp_path, keywords=RULES)
+    assert route(msg("@小助手 你好"), cfg).kind == "qa"
+    assert route(msg("@小助手 你好"), cfg).question == "你好"
+    assert route(msg("服务器故障"), cfg).kind == "keyword"
+    assert route(msg("服务器故障"), cfg).rule.id == "r2"
+    assert route(msg("吃了吗"), cfg).kind == "sample"
+    assert route(msg("吃了吗", is_self=True), cfg).kind == "ignore"
+
+
+def test_in_cooldown_counts_replied_hits_per_group(db):
+    rule = KeywordRule(id="r1", match_type="contains", pattern="x", groups=("all",),
+                       reply_type="text", reply_text="A", cooldown_minutes=10)
+    hit = db.add_keyword_hit("1@chatroom", "r1", sort_seq=5, now=100)
+    assert not in_cooldown(db, "1@chatroom", rule, now=200)
+    db.mark_keyword_replied(hit, now=120)
+    assert in_cooldown(db, "1@chatroom", rule, now=700)
+    assert not in_cooldown(db, "1@chatroom", rule, now=721)
+    assert not in_cooldown(db, "2@chatroom", rule, now=200)

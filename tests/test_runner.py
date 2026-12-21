@@ -1,0 +1,117 @@
+from types import SimpleNamespace
+
+from tests.helpers import TEST_NOW, FakeLLM, msg, write_config
+from wechat_group_bot.adapter.fake import FakeAdapter
+from wechat_group_bot.agent.evolve import Evolver
+from wechat_group_bot.agent.qa import AnswerService
+from wechat_group_bot.core.ratelimit import RateLimiter
+from wechat_group_bot.runner import Runner
+
+KEYWORD_RULES = [
+    {"id": "r1", "match": {"type": "contains", "pattern": "故障"}, "groups": ["all"],
+     "reply": {"type": "text", "text": "正在处理"}},
+]
+
+
+class RecordingEvolver(Evolver):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.run_calls: list[float] = []
+
+    def should_run(self, now):
+        # 主循环测试只验证手动触发的进化；每日补跑会消耗 FakeLLM 的预设回复，干扰问答断言
+        forced = float(self._db.get_setting("evolve_force_at", "0") or 0)
+        if forced > float(self._db.get_setting("last_evolve_at", "0") or 0):
+            return True, "manual"
+        return False, ""
+
+    def run(self, now):
+        self.run_calls.append(now)
+        return super().run(now)
+
+
+def make_env(tmp_path, db, keywords=KEYWORD_RULES, **overrides):
+    cfg = write_config(tmp_path, keywords=keywords, **overrides)
+    clock = [TEST_NOW]
+    adapter = FakeAdapter()
+    llm = FakeLLM("回答")
+    limiter = RateLimiter(cfg, randrange=lambda lo, hi: 0)
+    qa = AnswerService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None)
+    evolver = RecordingEvolver(db, llm, cfg)
+    runner = Runner(cfg, db, adapter, qa, evolver, clock=lambda: clock[0], sleep=lambda s: None)
+    return SimpleNamespace(cfg=cfg, clock=clock, adapter=adapter, llm=llm, qa=qa,
+                           evolver=evolver, runner=runner, db=db)
+
+
+def test_first_run_skips_history_and_cursor_advances(tmp_path, db):
+    env = make_env(tmp_path, db)
+    env.adapter.add(msg("旧消息1", seq=1), msg("旧消息2", seq=2))
+    env.runner.startup()
+    assert db.get_cursor("1@chatroom") == 2
+    assert env.runner.tick() == 0
+    env.adapter.add(msg("@小助手 你好", seq=3))
+    assert env.runner.tick() == 1
+    assert db.get_cursor("1@chatroom") == 3
+    assert len(env.adapter.sent) == 1
+    assert env.runner.tick() == 0
+    assert len(env.adapter.sent) == 1
+
+
+def test_messages_beyond_batch_size_are_read_next_tick(tmp_path, db):
+    env = make_env(tmp_path, db, poll={"batch_size": 2})
+    env.runner.startup()
+    env.adapter.add(msg("一", seq=1), msg("二", seq=2), msg("三", seq=3))
+    assert env.runner.tick() == 2
+    assert db.get_cursor("1@chatroom") == 2
+    assert env.runner.tick() == 1
+    assert db.get_cursor("1@chatroom") == 3
+    assert db.count_chat_samples_since(0) == 3
+
+
+def test_routes_sample_keyword_and_question(tmp_path, db):
+    # 同一轮里先后回复两条，放宽每分钟上限以免第二条被限流；限流本身在 test_qa.py 里验证
+    env = make_env(tmp_path, db, limit={"min_interval_seconds": [0, 0], "per_group_per_minute": 10})
+    env.runner.startup()
+    env.adapter.add(msg("吃了吗", seq=1), msg("服务器故障", seq=2), msg("@小助手 怎么回事", seq=3))
+    assert env.runner.tick() == 3
+    assert env.adapter.sent == [("1@chatroom", "正在处理"), ("1@chatroom", "@甲 回答")]
+    assert db.count_chat_samples_since(0) == 1
+    # 冷却期内同一规则再次命中，不重复回复
+    env.adapter.add(msg("又故障了", seq=4))
+    env.runner.tick()
+    assert len(env.adapter.sent) == 2
+
+
+def test_keyword_replies_obey_rate_limit(tmp_path, db):
+    # 不同规则连续命中时，关键词回复同样受「每群每分钟 1 条」约束
+    env = make_env(tmp_path, db, keywords=[
+        {"id": "r1", "match": {"type": "contains", "pattern": "故障"}, "groups": ["all"],
+         "reply": {"type": "text", "text": "A"}},
+        {"id": "r2", "match": {"type": "contains", "pattern": "紧急"}, "groups": ["all"],
+         "reply": {"type": "text", "text": "B"}},
+    ])
+    env.runner.startup()
+    env.adapter.add(msg("故障", seq=1), msg("紧急", seq=2))
+    assert env.runner.tick() == 2
+    assert env.adapter.sent == [("1@chatroom", "A")]
+
+
+def test_failed_send_is_not_replayed(tmp_path, db):
+    env = make_env(tmp_path, db)
+    env.runner.startup()
+    env.adapter.send_should_fail = True
+    env.adapter.add(msg("@小助手 一", seq=1))
+    env.runner.tick()
+    assert db.get_cursor("1@chatroom") == 1
+    assert db.count_answered_qa_since(0) == 0
+    env.adapter.send_should_fail = False
+    assert env.runner.tick() == 0
+    assert len(env.adapter.sent) == 1
+
+
+def test_evolution_runs_after_tick_when_requested(tmp_path, db):
+    env = make_env(tmp_path, db)
+    env.runner.startup()
+    env.evolver.request_run(env.clock[0])
+    env.runner.tick()
+    assert env.evolver.run_calls == [env.clock[0]]

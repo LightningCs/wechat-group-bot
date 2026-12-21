@@ -9,6 +9,8 @@ import json
 import logging
 from datetime import datetime
 
+from croniter import croniter
+
 from wechat_group_bot.agent.llm_client import LLMClient
 from wechat_group_bot.agent.persona import StyleProfile
 from wechat_group_bot.config import Config
@@ -36,14 +38,17 @@ class Evolver:
         self._cfg = cfg
 
     def should_run(self, now: float) -> tuple[bool, str]:
-        """三种触发：手动、累计新增问答达到阈值、到达每日时间（错过的在下次启动补跑）。"""
+        """两种触发：手动登记；或 cron 最近一个触发时刻晚于上次进化（含上次尝试）。
+
+        时间都是本地时间。错过多个触发时刻也只触发一次：触发后（即使因没有新样本而跳过）
+        会更新上次进化时间，之后要等下一个触发时刻才会再次触发。
+        """
         last = float(self._db.get_setting("last_evolve_at", "0") or 0)
         if float(self._db.get_setting("evolve_force_at", "0") or 0) > last:
             return True, "manual"
-        if self._db.count_answered_qa_since(last) >= self._cfg.evolve_min_new_qa:
-            return True, "qa_count"
-        if self._due_time_reached(now, last):
-            return True, "daily"
+        previous = croniter(self._cfg.evolve_cron, datetime.fromtimestamp(now)).get_prev(datetime)
+        if previous > datetime.fromtimestamp(last):
+            return True, "cron"
         return False, ""
 
     def request_run(self, now: float) -> None:
@@ -94,13 +99,6 @@ class Evolver:
         self._mark_attempted(now)
         log.info("[evolve] style_version=%s rationale=%s", version, rationale)
         return version
-
-    def _due_time_reached(self, now: float, last: float) -> bool:
-        hour, minute = (int(part) for part in self._cfg.evolve_time.split(":"))
-        target = datetime.fromtimestamp(now).replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if target.timestamp() > now:
-            return False  # 今天的时间点还没到
-        return last < target.timestamp()
 
 
 def build_evolve_prompt(chats: list[dict], qas: list[dict]) -> str:

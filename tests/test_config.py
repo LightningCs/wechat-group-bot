@@ -67,12 +67,14 @@ def test_empty_values_fall_back_to_defaults(tmp_path):
     data["llm"]["base_url"] = None
     data["storage"] = {"path": None, "qa_retention_days": None}
     data["log"] = {"path": None}
+    data["evolve"] = {"cron": None}
     data["limit"] = {"min_interval_seconds": None}
     cfg = load_config(_write(tmp_path, data))
     assert cfg.llm_api_key == ""
     assert cfg.llm_base_url == "http://127.0.0.1:3425/v1"
     assert (cfg.storage_path, cfg.log_path) == ("data/bot.db", "logs/bot.log")
     assert (cfg.qa_retention_days, cfg.min_interval_seconds) == (90, (20, 60))
+    assert cfg.evolve_cron == "0 * * * *"
 
 
 @pytest.mark.parametrize("interval", [
@@ -105,19 +107,18 @@ def test_min_interval_accepts_int_like_values(tmp_path, interval, expected):
     assert load_config(_write(tmp_path, data)).min_interval_seconds == expected
 
 
-@pytest.mark.parametrize("value", ["24:00", "23:60", "3pm", "0300", 1230])
-def test_invalid_evolve_time_is_rejected(tmp_path, value):
-    # 进化时间会被 split(":") 后直接用来拼时间：格式不对必须在校验阶段报错，而不是启动后才崩溃
+@pytest.mark.parametrize("value", ["", "every hour", "61 * * * *", "0 0 0", 123, True])
+def test_invalid_evolve_cron_is_rejected(tmp_path, value):
+    # 进化触发时刻由 croniter 解析：表达式不合法必须在加载配置时报错，
+    # 否则主循环每一轮轮询都会在计算触发时刻时抛异常
     data = _base()
-    data["evolve"] = {"time": value}
-    with pytest.raises(ConfigError, match="evolve.time: 格式应为 HH:MM"):
+    data["evolve"] = {"cron": value}
+    with pytest.raises(ConfigError, match="evolve.cron: 不是合法的 cron 表达式"):
         load_config(_write(tmp_path, data))
 
 
-def test_evolve_time_accepts_single_digit_hour(tmp_path):
-    data = _base()
-    data["evolve"] = {"time": "3:00"}
-    assert load_config(_write(tmp_path, data)).evolve_time == "3:00"
+def test_evolve_cron_defaults_to_hourly(tmp_path):
+    assert load_config(_write(tmp_path, _base())).evolve_cron == "0 * * * *"
 
 
 @pytest.mark.parametrize("mutate, field", [

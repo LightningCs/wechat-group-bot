@@ -11,10 +11,11 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from croniter import croniter
 
 GROUP_ID_RE = re.compile(r"^\d+@chatroom$")
-EVOLVE_TIME_RE = re.compile(r"^([01]?\d|2[0-3]):[0-5]\d$")
 DEFAULT_LLM_BASE_URL = "http://127.0.0.1:3425/v1"
+DEFAULT_EVOLVE_CRON = "0 * * * *"
 
 
 class ConfigError(ValueError):
@@ -59,8 +60,7 @@ class Config:
     llm_model: str
     llm_timeout_seconds: int
     llm_api_key: str
-    evolve_time: str
-    evolve_min_new_qa: int
+    evolve_cron: str
     evolve_chat_samples: int
     evolve_qa_samples: int
     evolve_keep_versions: int
@@ -230,9 +230,10 @@ def load_config(path: str | Path) -> Config:
         if not GROUP_ID_RE.match(str(g)):
             raise ConfigError(f"groups: 「{g}」不是 xxxx@chatroom 格式")
     lo, hi = _parse_interval(_get_opt(raw, ("limit", "min_interval_seconds"), [20, 60]))
-    evolve_time = str(_get_opt(raw, ("evolve", "time"), "03:00")).strip()
-    if not EVOLVE_TIME_RE.match(evolve_time):
-        raise ConfigError("evolve.time: 格式应为 HH:MM")
+    evolve_cron = str(_get_opt(raw, ("evolve", "cron"), DEFAULT_EVOLVE_CRON)).strip()
+    if not croniter.is_valid(evolve_cron):
+        # 表达式留到运行时才解析的话，主循环每一轮计算触发时刻都会抛异常
+        raise ConfigError("evolve.cron: 不是合法的 cron 表达式")
     keep = int(_get_opt(raw, ("evolve", "keep_versions"), 10))
     if keep < 1:
         raise ConfigError("evolve.keep_versions: 必须 ≥ 1")
@@ -253,8 +254,7 @@ def load_config(path: str | Path) -> Config:
         llm_model=str(_get(raw, "llm", "model")),
         llm_timeout_seconds=int(_get_opt(raw, ("llm", "timeout_seconds"), 60)),
         llm_api_key=str(_get_opt(raw, ("llm", "api_key"), "")),
-        evolve_time=evolve_time,
-        evolve_min_new_qa=int(_get_opt(raw, ("evolve", "min_new_qa"), 20)),
+        evolve_cron=evolve_cron,
         evolve_chat_samples=int(_get_opt(raw, ("evolve", "chat_samples"), 200)),
         evolve_qa_samples=int(_get_opt(raw, ("evolve", "qa_samples"), 50)),
         evolve_keep_versions=keep,

@@ -5,8 +5,8 @@ from tests.helpers import FakeLLM, write_config
 from wechat_group_bot.agent.evolve import Evolver, build_evolve_prompt, parse_evolve_output
 
 
-def _ts(hour, minute=0):
-    return datetime(2026, 12, 21, hour, minute).timestamp()
+def _ts(hour, minute=0, second=0, day=21):
+    return datetime(2026, 12, day, hour, minute, second).timestamp()
 
 
 def _valid_output(tone="轻松"):
@@ -14,23 +14,43 @@ def _valid_output(tone="轻松"):
                       ensure_ascii=False)
 
 
-def test_should_run_three_triggers(db, tmp_path):
-    cfg = write_config(tmp_path, evolve={"time": "03:00", "min_new_qa": 2})
-    evolver = Evolver(db, FakeLLM(), cfg)
-    assert evolver.should_run(_ts(1)) == (False, "")
-    assert evolver.should_run(_ts(4)) == (True, "daily")
-    db.set_setting("last_evolve_at", _ts(3, 30))
-    assert evolver.should_run(_ts(4)) == (False, "")
-    evolver.request_run(_ts(5))
-    assert evolver.should_run(_ts(5)) == (True, "manual")
-    db.set_setting("evolve_force_at", "0")
-    db.add_qa("1@chatroom", "甲", "问", "答", 0, "answered", now=_ts(6))
-    db.add_qa("1@chatroom", "甲", "问", "答", 0, "answered", now=_ts(6))
-    assert evolver.should_run(_ts(6)) == (True, "qa_count")
+def test_should_run_manual_request_takes_priority(db, tmp_path):
+    # 手动登记的进化优先于 cron；这里把 cron 设成每天一次，避免与手动触发的时刻重叠
+    evolver = Evolver(db, FakeLLM(), write_config(tmp_path, evolve={"cron": "0 0 * * *"}))
+    db.set_setting("last_evolve_at", _ts(12))
+    assert evolver.should_run(_ts(12, 30)) == (False, "")
+    evolver.request_run(_ts(13))
+    assert evolver.should_run(_ts(13)) == (True, "manual")
+
+
+def test_should_run_fires_once_previous_cron_time_is_newer_than_last_run(db, tmp_path):
+    # 每小时的第 0 分钟触发一次：最近一个整点晚于上次进化才触发。
+    # 恰好停在整点那一秒时「上一个触发时刻」还是前一个整点（croniter 不把起始时刻本身算进去），所以用 11:00:01
+    evolver = Evolver(db, FakeLLM(), write_config(tmp_path, evolve={"cron": "0 * * * *"}))
+    db.set_setting("last_evolve_at", _ts(10, 5))
+    assert evolver.should_run(_ts(10, 59)) == (False, "")
+    assert evolver.should_run(_ts(11, 0, 1)) == (True, "cron")
+    # 错过多个整点也只补跑一次：之后 last_evolve_at 更新，不会连续触发
+    assert evolver.should_run(_ts(12, 30)) == (True, "cron")
+
+
+def test_should_run_daily_cron_fires_once_after_its_time(db, tmp_path):
+    # 每天 02:30：只在过了 02:30 之后触发一次；没有新样本时跳过，但同样记下时间，当天不会再触发
+    llm = FakeLLM()
+    evolver = Evolver(db, llm, write_config(tmp_path, evolve={"cron": "30 2 * * *"}))
+    db.set_setting("last_evolve_at", _ts(10, 5))  # 21 日 10:05 进化过
+    assert evolver.should_run(_ts(23, 59)) == (False, "")
+    assert evolver.should_run(_ts(2, 29, day=22)) == (False, "")
+    assert evolver.should_run(_ts(2, 30, 1, day=22)) == (True, "cron")
+    assert evolver.run(_ts(2, 31, day=22)) is None  # 没有新样本：跳过
+    assert llm.calls == []
+    assert evolver.should_run(_ts(3, 0, day=22)) == (False, "")
+    assert evolver.should_run(_ts(23, 59, day=22)) == (False, "")
+    assert evolver.should_run(_ts(2, 30, 1, day=23)) == (True, "cron")
 
 
 def test_run_saves_new_version_and_prunes(db, tmp_path):
-    cfg = write_config(tmp_path, evolve={"min_new_qa": 1, "keep_versions": 2})
+    cfg = write_config(tmp_path, evolve={"keep_versions": 2})
     llm = FakeLLM(_valid_output("轻松"))
     evolver = Evolver(db, llm, cfg)
     db.add_chat_sample("1@chatroom", "成员1", "大家好", msg_time=1, now=_ts(4))

@@ -20,7 +20,7 @@ class RecordingEvolver(Evolver):
         self.run_calls: list[float] = []
 
     def should_run(self, now):
-        # 主循环测试只验证手动触发的进化；每日补跑会消耗 FakeLLM 的预设回复，干扰问答断言
+        # 主循环测试只验证手动触发的进化；按 cron 自动触发的进化会消耗 FakeLLM 的预设回复，干扰问答断言
         forced = float(self._db.get_setting("evolve_force_at", "0") or 0)
         if forced > float(self._db.get_setting("last_evolve_at", "0") or 0):
             return True, "manual"

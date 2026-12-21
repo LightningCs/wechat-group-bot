@@ -21,8 +21,12 @@ llm:
   timeout_seconds: 60
   api_key: ""
 evolve:
-  time: "03:00"
-  min_new_qa: 20
+  # 自动进化的触发时刻（cron 表达式，按本地时间）：过了最近一个触发时刻就进化一次，没有新增样本时跳过。
+  # 表达式里含有 *，必须加引号。示例：
+  #   "0 * * * *"     每小时
+  #   "30 2 * * *"    每天 02:30
+  #   "*/10 * * * *"  每 10 分钟
+  cron: "0 * * * *"
   chat_samples: 200
   qa_samples: 50
   keep_versions: 10

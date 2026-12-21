@@ -51,6 +51,8 @@ uv run python -m wechat_group_bot style rollback --to 1
 uv run python -m wechat_group_bot style evolve --now
 ```
 
+自动进化按 `config.yaml` 里 `evolve.cron` 指定的时刻触发（按本地时间，默认 `"0 * * * *"`，即每小时的第 0 分钟）：过了最近一个触发时刻就进化一次，没有新增样本时跳过。例如 `"30 2 * * *"` 表示每天 02:30，`"*/10 * * * *"` 表示每 10 分钟；表达式里含有 `*`，需要加引号。上面的 `style evolve --now` 用于随时手动触发一次。
+
 ## 注意
 
 - 自动发言有触发微信风控的可能；程序默认限制每个群每小时最多 5 条、每分钟最多 1 条回复，两次发送之间随机间隔 20–60 秒，23:00–08:00 不回复，均可在 `config.yaml` 的 `limit` 段调整。

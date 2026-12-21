@@ -1,0 +1,56 @@
+# 微信群智能体（wechat-group-bot）
+
+用闲置微信账号在白名单群里提供两类能力：
+
+- **被 @ 问答**：群成员 @ 它（或用配置的前缀）提问时，由大模型生成回答。
+- **关键词监控**：群消息命中规则时，在群里回复。
+
+智能体带固定人设，并会定期根据群聊和自己的问答记录自动调整说话风格；风格有历史版本，可随时回退。
+设计文档见 `docs/superpowers/specs/`。
+
+## 运行条件
+
+- Windows 10/11，微信 4.1.12 及以上的 Windows 客户端，闲置账号已登录且窗口在桌面上可见。
+- 本机有 OpenAI 兼容的模型网关（默认使用 magpie：`http://127.0.0.1:3425/v1`）。
+
+## 快速开始
+
+```bash
+uv sync
+copy config.example.yaml config.yaml
+uv run python -m wechat_group_bot check --config config.yaml   # 检查微信数据库与模型网关
+uv run python -m wechat_group_bot groups list --config config.yaml   # 查询群 ID，填入 groups
+uv run python -m wechat_group_bot run --config config.yaml      # 启动，Ctrl+C 停止
+```
+
+日志同时输出到控制台和 `logs/bot.log`。
+
+## 关键词规则示例
+
+```yaml
+keywords:
+  - id: alert
+    match: {type: regex, pattern: "紧急|故障"}
+    groups: [all]                  # 或填写群 ID 列表
+    reply: {type: text, text: "收到，正在处理。"}
+    cooldown_minutes: 10
+  - id: polite
+    match: {type: contains, pattern: "谢谢"}
+    groups: ["12345@chatroom"]
+    reply: {type: llm, instruction: "简短回应感谢"}   # 由模型生成回复
+```
+
+## 风格版本管理
+
+```bash
+uv run python -m wechat_group_bot style list
+uv run python -m wechat_group_bot style show --version 2
+uv run python -m wechat_group_bot style rollback --to 1
+uv run python -m wechat_group_bot style evolve --now
+```
+
+## 注意
+
+- 自动发言有触发微信风控的可能；程序默认限制每个群每小时最多 5 条回复、23:00–08:00 不回复，可在 `config.yaml` 调整。
+- 问答和风格进化会把群聊内容发送到模型服务。
+- 发送消息依赖可见的微信窗口；锁屏或远程桌面最小化时发送会失败。

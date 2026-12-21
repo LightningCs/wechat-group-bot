@@ -9,7 +9,10 @@ qa:
   anonymize_context: false
   max_question_age_minutes: 10
   max_reply_chars: 800
-groups: ["12345@chatroom"]     # 白名单群 ID，用 `groups list` 查询
+# 白名单群 ID，用 `groups list` 查询。
+# 发消息时程序按群名打开微信会话：群名由群 ID 从微信的群列表里查出（即 `groups list` 显示的群名），
+# 查不到群名时才退回用群 ID；所以这里只填群 ID，不需要填群名
+groups: ["12345@chatroom"]
 keywords: []                   # 规则格式见设计文档第 10 节
 llm:
   base_url: "http://127.0.0.1:3425/v1"

@@ -5,6 +5,7 @@ import argparse
 import logging
 import sys
 import time
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from wechat_group_bot.agent.evolve import Evolver
@@ -21,14 +22,31 @@ from wechat_group_bot.storage.db import Database
 
 log = logging.getLogger("wechat_group_bot.cli")
 
+# 日志文件按大小轮转：常驻进程若只往一个文件追加，日志会一直增长直到占满磁盘
+LOG_MAX_BYTES = 5 * 1024 * 1024
+LOG_BACKUP_COUNT = 3
+
 
 def setup_logging(log_path: str) -> None:
+    """让本程序的日志同时输出到控制台和按大小轮转的日志文件。
+
+    处理器挂在 wechat_group_bot 自己的记录器上，而不是用 basicConfig 挂在根记录器上：
+    接入层延迟导入的 wechatauto 在首次导入时会清空根记录器的全部处理器并换成它自己的，
+    挂在根记录器上的文件处理器会随之丢失，日志文件就永远是空的。
+    """
     Path(log_path).parent.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-        handlers=[logging.StreamHandler(), logging.FileHandler(log_path, encoding="utf-8")],
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    handlers = (
+        logging.StreamHandler(),
+        RotatingFileHandler(log_path, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT, encoding="utf-8"),
     )
+    bot_logger = logging.getLogger("wechat_group_bot")
+    bot_logger.setLevel(logging.INFO)
+    # 本程序的日志只由上面的处理器输出，不再转发到根记录器：根记录器上可能还有别的控制台处理器，转发会在控制台重复输出
+    bot_logger.propagate = False
+    for handler in handlers:
+        handler.setFormatter(formatter)
+        bot_logger.addHandler(handler)
 
 
 def _open_db(cfg) -> Database:

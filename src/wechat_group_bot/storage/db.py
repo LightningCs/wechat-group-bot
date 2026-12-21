@@ -227,7 +227,9 @@ class Database:
         ).fetchone()
         return int(row[0])
 
-    def prune(self, chat_days: int, hit_days: int, now: float) -> None:
+    def prune(self, chat_days: int, hit_days: int, qa_days: int, now: float) -> None:
+        """删除超过各自保留期的群聊样本、关键词命中与问答记录；保留天数为 0 表示全部删除。"""
         self._conn.execute("DELETE FROM chat_sample WHERE created_at < ?", (now - chat_days * 86400,))
         self._conn.execute("DELETE FROM keyword_hit WHERE created_at < ?", (now - hit_days * 86400,))
+        self._conn.execute("DELETE FROM qa_log WHERE created_at < ?", (now - qa_days * 86400,))
         self._conn.commit()

@@ -1,7 +1,10 @@
+import logging
+from logging.handlers import RotatingFileHandler
+
 import yaml
 
 from tests.helpers import BASE_CONFIG
-from wechat_group_bot.cli import main
+from wechat_group_bot.cli import main, setup_logging
 from wechat_group_bot.storage.db import Database
 
 
@@ -40,3 +43,67 @@ def test_invalid_config_exits_with_2(tmp_path, capsys):
     path.write_text(yaml.safe_dump({"groups": ["bad"]}, allow_unicode=True), encoding="utf-8")
     assert main(["check", "--config", str(path)]) == 2
     assert "配置错误" in capsys.readouterr().err
+
+
+def _run_with_setup_logging(tmp_path, action) -> list[str]:
+    """执行 setup_logging 后运行 action，返回日志目录里的文件名（已排序）。
+
+    setup_logging 改动的是进程级的日志配置，action 里也可能改动根记录器：
+    测完把涉及的记录器精确还原，并关闭本次打开的日志文件（Windows 上文件不关闭，临时目录无法清理）。
+    """
+    log_dir = tmp_path / "logs"
+    saved = [(lg, lg.handlers[:], lg.level, lg.propagate) for lg in (logging.getLogger(), logging.getLogger("wechat_group_bot"))]
+    try:
+        setup_logging(str(log_dir / "bot.log"))
+        action()
+    finally:
+        for logger, handlers, level, propagate in saved:
+            for handler in logger.handlers[:]:
+                if handler not in handlers:
+                    logger.removeHandler(handler)
+                    handler.close()
+            logger.handlers[:] = handlers
+            logger.setLevel(level)
+            logger.propagate = propagate
+    return sorted(p.name for p in log_dir.iterdir())
+
+
+def test_log_file_is_rotated_by_size(tmp_path):
+    # 日志按大小轮转（单个 5 MB，保留 3 份备份）：常驻进程若只往一个文件追加，日志会一直增长直到占满磁盘
+    limits = {}
+
+    def write_oversized_line():
+        logger = logging.getLogger("wechat_group_bot.rotation")
+        # 先写一行普通日志：标准库不会轮转空文件（Python 3.12 起），只有非空文件超过上限才轮转
+        logger.info("first line")
+        logger.info("x" * (5 * 1024 * 1024 + 100))
+        rotating = next(h for h in logging.getLogger("wechat_group_bot").handlers
+                        if isinstance(h, RotatingFileHandler))
+        limits["size, backups"] = (rotating.maxBytes, rotating.backupCount)
+
+    # 轮转参数在 action 里记下来：helper 返回时已经关闭并移除了日志处理器
+    assert _run_with_setup_logging(tmp_path, write_oversized_line) == ["bot.log", "bot.log.1"]
+    log_dir = tmp_path / "logs"
+    # 轮转前的内容进了备份文件，超长的那一行写在新文件里
+    assert "first line" in (log_dir / "bot.log.1").read_text(encoding="utf-8")
+    assert "first line" not in (log_dir / "bot.log").read_text(encoding="utf-8")
+    assert limits["size, backups"] == (5 * 1024 * 1024, 3)
+
+
+def test_log_handlers_survive_root_logger_being_cleared(tmp_path, capsys):
+    # 接入层延迟导入的 wechatauto 在首次导入时会清空根记录器上的全部处理器、换成它自己的。
+    # 本程序的日志处理器如果挂在根记录器上会随之丢失，logs/bot.log 永远是空的。
+    # 这里直接模拟「根记录器被清空」，不在单元测试里导入真实库
+    def clear_root_handlers():
+        root = logging.getLogger()
+        for handler in root.handlers[:]:
+            root.removeHandler(handler)
+        root.addHandler(logging.NullHandler())
+        root.setLevel(logging.DEBUG)
+        logging.getLogger("wechat_group_bot.runner").info("[runner] after_root_cleared")
+
+    assert _run_with_setup_logging(tmp_path, clear_root_handlers) == ["bot.log"]
+    log_text = (tmp_path / "logs" / "bot.log").read_text(encoding="utf-8")
+    assert "[runner] after_root_cleared" in log_text
+    # 控制台输出且只输出一次：本程序的日志不再转发到根记录器
+    assert capsys.readouterr().err.count("[runner] after_root_cleared") == 1

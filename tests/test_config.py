@@ -65,15 +65,14 @@ def test_empty_values_fall_back_to_defaults(tmp_path):
     data = _base()
     data["llm"]["api_key"] = None
     data["llm"]["base_url"] = None
-    data["storage"] = {"path": None}
+    data["storage"] = {"path": None, "qa_retention_days": None}
     data["log"] = {"path": None}
-    data["evolve"] = {"time": None}
     data["limit"] = {"min_interval_seconds": None}
     cfg = load_config(_write(tmp_path, data))
     assert cfg.llm_api_key == ""
     assert cfg.llm_base_url == "http://127.0.0.1:3425/v1"
     assert (cfg.storage_path, cfg.log_path) == ("data/bot.db", "logs/bot.log")
-    assert (cfg.evolve_time, cfg.min_interval_seconds) == ("03:00", (20, 60))
+    assert (cfg.qa_retention_days, cfg.min_interval_seconds) == (90, (20, 60))
 
 
 @pytest.mark.parametrize("interval", [
@@ -162,6 +161,16 @@ def test_interval_bounds_and_keep_versions(tmp_path):
     data["limit"] = {}
     data["evolve"] = {"keep_versions": 0}
     with pytest.raises(ConfigError, match="keep_versions"):
+        load_config(_write(tmp_path, data))
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, "abc", True])
+def test_invalid_qa_retention_days_is_rejected(tmp_path, value):
+    # 负的天数会让清理的截止时间点落到未来，把刚写入的问答记录全部删掉；
+    # 带小数的值若放行会被 int() 悄悄截断
+    data = _base()
+    data["storage"] = {"qa_retention_days": value}
+    with pytest.raises(ConfigError, match="storage.qa_retention_days"):
         load_config(_write(tmp_path, data))
 
 

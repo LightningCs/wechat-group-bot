@@ -65,15 +65,17 @@ def test_run_skips_when_nothing_new(db, tmp_path):
 
 
 def _seed_expired(db):
-    """一条超出保留期（1 天）的群聊样本和一条同样过期的关键词命中；进化基准时间记为 4 点。"""
+    """一条超出保留期（1 天）的群聊样本、一条同样过期的关键词命中和一条同样过期的问答记录；进化基准时间记为 4 点。"""
     db.set_setting("last_evolve_at", _ts(4))
     db.add_chat_sample("1@chatroom", "成员1", "过期消息", msg_time=1, now=_ts(4) - 2 * 86400)
     db.add_keyword_hit("1@chatroom", "r1", sort_seq=1, now=_ts(4) - 2 * 86400)
+    db.add_qa("1@chatroom", "成员1", "过期提问", "", 0, "answered", now=_ts(4) - 2 * 86400)
 
 
 def _retention_cfg(tmp_path):
     return write_config(tmp_path, storage={"chat_sample_retention_days": 1,
-                                           "keyword_hit_retention_days": 1})
+                                           "keyword_hit_retention_days": 1,
+                                           "qa_retention_days": 1})
 
 
 def test_skipped_run_still_prunes_expired_samples(db, tmp_path):
@@ -84,6 +86,7 @@ def test_skipped_run_still_prunes_expired_samples(db, tmp_path):
     assert llm.calls == []  # 确实是「跳过」这条路径
     assert db.count_chat_samples_since(0) == 0
     assert db._conn.execute("SELECT COUNT(*) FROM keyword_hit").fetchone()[0] == 0
+    assert db._conn.execute("SELECT COUNT(*) FROM qa_log").fetchone()[0] == 0
 
 
 def test_failed_run_still_prunes_expired_samples(db, tmp_path):
@@ -96,6 +99,7 @@ def test_failed_run_still_prunes_expired_samples(db, tmp_path):
     assert len(llm.calls) == 1  # 确实走到了模型调用
     assert [r["text"] for r in db.recent_chat_samples(10)] == ["当天消息"]
     assert db._conn.execute("SELECT COUNT(*) FROM keyword_hit").fetchone()[0] == 0
+    assert db._conn.execute("SELECT COUNT(*) FROM qa_log").fetchone()[0] == 0
 
 
 def test_parse_evolve_output_accepts_code_fence():

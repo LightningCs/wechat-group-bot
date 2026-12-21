@@ -39,5 +39,6 @@ storage:
   path: "data/bot.db"
   chat_sample_retention_days: 30
   keyword_hit_retention_days: 30
+  qa_retention_days: 90         # 问答记录保留天数，每次风格进化结束时清理过期的记录
 log:
   path: "logs/bot.log"

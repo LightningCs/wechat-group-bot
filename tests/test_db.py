@@ -58,5 +58,15 @@ def test_settings_chat_samples_and_prune(db):
     db.add_chat_sample("1@chatroom", "成员2", "新消息", msg_time=100, now=100)
     assert [r["text"] for r in db.recent_chat_samples(10)] == ["旧消息", "新消息"]
     assert db.count_chat_samples_since(50) == 1
-    db.prune(chat_days=0, hit_days=0, now=1000)
+    db.prune(chat_days=0, hit_days=0, qa_days=0, now=1000)
     assert db.count_chat_samples_since(0) == 0
+
+
+def test_prune_deletes_expired_qa_logs_regardless_of_status(db):
+    # 问答记录按保留天数清理，不看状态：所有状态都是同一种数据，越积越多
+    db.add_qa("1@chatroom", "甲", "过期的问", "", 0, "skipped_rate_limit", now=99)
+    db.add_qa("1@chatroom", "甲", "保留期边界上的问", "答", 0, "answered", now=100)
+    db.add_qa("1@chatroom", "甲", "新问", "答", 0, "send_failed", now=101)
+    db.prune(chat_days=0, hit_days=0, qa_days=1, now=100 + 86400)
+    rows = db._conn.execute("SELECT question FROM qa_log ORDER BY id").fetchall()
+    assert [row[0] for row in rows] == ["保留期边界上的问", "新问"]

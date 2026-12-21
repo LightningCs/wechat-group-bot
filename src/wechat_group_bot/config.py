@@ -75,6 +75,7 @@ class Config:
     storage_path: str
     chat_sample_retention_days: int
     keyword_hit_retention_days: int
+    qa_retention_days: int
     log_path: str
 
     def nickname_for(self, group_id: str) -> str:
@@ -129,6 +130,20 @@ def _parse_interval(raw: Any) -> tuple[int, int]:
     if lo > hi:
         raise ConfigError(f"{field}: 下界不能大于上界")
     return lo, hi
+
+
+def _parse_non_negative_int(raw: Any, field: str) -> int:
+    """取一个非负整数配置项。
+
+    负数会让「过期时间点」落到未来，把刚写入的记录全部删掉；
+    带小数的值若放行会被 int() 悄悄截断，所以在这一步就拦下。
+    """
+    if not _int_like(raw):
+        raise ConfigError(f"{field}: 应为非负整数，实际为 {raw!r}")
+    value = int(raw)
+    if value < 0:
+        raise ConfigError(f"{field}: 不能为负数，实际为 {raw!r}")
+    return value
 
 
 def _load_nicknames_by_group(raw: Any) -> dict[str, str]:
@@ -254,5 +269,7 @@ def load_config(path: str | Path) -> Config:
         storage_path=str(_get_opt(raw, ("storage", "path"), "data/bot.db")),
         chat_sample_retention_days=int(_get_opt(raw, ("storage", "chat_sample_retention_days"), 30)),
         keyword_hit_retention_days=int(_get_opt(raw, ("storage", "keyword_hit_retention_days"), 30)),
+        qa_retention_days=_parse_non_negative_int(
+            _get_opt(raw, ("storage", "qa_retention_days"), 90), "storage.qa_retention_days"),
         log_path=str(_get_opt(raw, ("log", "path"), "logs/bot.log")),
     )

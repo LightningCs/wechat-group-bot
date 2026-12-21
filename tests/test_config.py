@@ -41,6 +41,7 @@ def test_nickname_can_be_overridden_per_group(tmp_path):
     (lambda d: d.pop("groups"), "groups"),
     (lambda d: d["groups"].append("bad"), "groups"),
     (lambda d: d["bot"].pop("nickname"), "bot.nickname"),
+    (lambda d: d["bot"].__setitem__("nickname", " "), "bot.nickname"),
     (lambda d: d["llm"].pop("model"), "llm.model"),
 ])
 def test_invalid_config_reports_field(tmp_path, mutate, field):

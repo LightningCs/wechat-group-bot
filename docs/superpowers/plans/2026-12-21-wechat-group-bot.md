@@ -212,6 +212,7 @@ def test_nickname_can_be_overridden_per_group(tmp_path):
     (lambda d: d.pop("groups"), "groups"),
     (lambda d: d["groups"].append("bad"), "groups"),
     (lambda d: d["bot"].pop("nickname"), "bot.nickname"),
+    (lambda d: d["bot"].__setitem__("nickname", " "), "bot.nickname"),
     (lambda d: d["llm"].pop("model"), "llm.model"),
 ])
 def test_invalid_config_reports_field(tmp_path, mutate, field):
@@ -449,6 +450,10 @@ def _load_rules(raw: Any) -> tuple[KeywordRule, ...]:
 def load_config(path: str | Path) -> Config:
     with open(path, encoding="utf-8") as fh:
         raw = yaml.safe_load(fh) or {}
+    nickname = str(_get(raw, "bot", "nickname")).strip()
+    if not nickname:
+        # 空昵称会让触发词退化成单独的「@」，任何带 @ 的消息都会被当成提问
+        raise ConfigError("bot.nickname: 不能为空")
     groups_raw = _get(raw, "groups")
     if not isinstance(groups_raw, list) or not groups_raw:
         raise ConfigError("groups: 不能为空")
@@ -464,7 +469,7 @@ def load_config(path: str | Path) -> Config:
         raise ConfigError("evolve.keep_versions: 必须 ≥ 1")
     start, end = _parse_quiet_hours(_get_opt(raw, ("limit", "quiet_hours"), "23:00-08:00"))
     return Config(
-        nickname=str(_get(raw, "bot", "nickname")),
+        nickname=nickname,
         nicknames_by_group={str(k): str(v) for k, v in (_get_opt(raw, ("bot", "nicknames_by_group"), {}) or {}).items()},
         prefixes=tuple(str(p) for p in _get_opt(raw, ("qa", "prefixes"), [])),
         mention_asker=bool(_get_opt(raw, ("qa", "mention_asker"), True)),
@@ -501,7 +506,7 @@ def load_config(path: str | Path) -> Config:
 - [ ] **Step 5: 运行测试确认通过**
 
 Run: `uv run pytest tests/test_config.py -v`
-Expected: 8 个测试全部 PASS。
+Expected: 9 个测试全部 PASS。
 
 - [ ] **Step 6: Commit**
 
@@ -2900,7 +2905,7 @@ uv run python -m wechat_group_bot style evolve --now
 - [ ] **Step 2: 运行全部单元测试**
 
 Run: `uv run pytest -v`
-Expected: 全部 PASS（`test_config.py` 8 个、`test_db.py` 5 个、`test_ratelimit.py` 4 个、`test_core.py` 6 个、`test_persona.py` 3 个、`test_qa.py` 7 个、`test_evolve.py` 4 个、`test_runner.py` 6 个、`test_adapter.py` 5 个、`test_cli.py` 2 个，共 50 个）。
+Expected: 全部 PASS（`test_config.py` 9 个、`test_db.py` 5 个、`test_ratelimit.py` 4 个、`test_core.py` 6 个、`test_persona.py` 3 个、`test_qa.py` 7 个、`test_evolve.py` 4 个、`test_runner.py` 6 个、`test_adapter.py` 5 个、`test_cli.py` 2 个，共 51 个）。
 
 - [ ] **Step 3: 端到端手工验证（需要一个只含闲置账号与主账号的测试群）**
 

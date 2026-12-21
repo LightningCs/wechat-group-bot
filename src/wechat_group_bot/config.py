@@ -152,6 +152,10 @@ def _load_rules(raw: Any) -> tuple[KeywordRule, ...]:
 def load_config(path: str | Path) -> Config:
     with open(path, encoding="utf-8") as fh:
         raw = yaml.safe_load(fh) or {}
+    nickname = str(_get(raw, "bot", "nickname")).strip()
+    if not nickname:
+        # 空昵称会让触发词退化成单独的「@」，任何带 @ 的消息都会被当成提问
+        raise ConfigError("bot.nickname: 不能为空")
     groups_raw = _get(raw, "groups")
     if not isinstance(groups_raw, list) or not groups_raw:
         raise ConfigError("groups: 不能为空")
@@ -167,7 +171,7 @@ def load_config(path: str | Path) -> Config:
         raise ConfigError("evolve.keep_versions: 必须 ≥ 1")
     start, end = _parse_quiet_hours(_get_opt(raw, ("limit", "quiet_hours"), "23:00-08:00"))
     return Config(
-        nickname=str(_get(raw, "bot", "nickname")),
+        nickname=nickname,
         nicknames_by_group={str(k): str(v) for k, v in (_get_opt(raw, ("bot", "nicknames_by_group"), {}) or {}).items()},
         prefixes=tuple(str(p) for p in _get_opt(raw, ("qa", "prefixes"), [])),
         mention_asker=bool(_get_opt(raw, ("qa", "mention_asker"), True)),

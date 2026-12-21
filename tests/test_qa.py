@@ -31,11 +31,22 @@ def test_answer_is_sent_and_logged(env):
     question = msg("@小助手 你好", seq=2)
     context = [msg("大家好", seq=1)]
     assert env.service.answer(question, "你好", context, now=TEST_NOW) == ANSWERED
-    assert env.adapter.sent == [("1@chatroom", "@甲 这是回答")]
+    assert env.adapter.sent == [("1@chatroom", "这是回答")]
     system_prompt, messages = env.llm.calls[0]
     assert "你是小助手" in system_prompt and "默认风格" in system_prompt
-    assert messages == [{"role": "user", "content": "甲: 大家好"}, {"role": "user", "content": "你好"}]
+    assert messages == [{"role": "user", "content": "甲: 大家好"},
+                        {"role": "user", "content": "【本次提问】你好"}]
     assert env.db.count_answered_qa_since(0) == 1
+
+
+def test_mention_asker_prefix_only_when_enabled(tmp_path, db):
+    # 默认不在回复开头 @ 提问者；只有显式打开 qa.mention_asker 时才加
+    cfg = write_config(tmp_path, qa={"mention_asker": True})
+    adapter, llm = FakeAdapter(), FakeLLM("这是回答")
+    service = AnswerService(db, adapter, llm, cfg, RateLimiter(cfg, randrange=lambda lo, hi: 0),
+                            clock=lambda: TEST_NOW, sleep=lambda s: None)
+    service.answer(msg("@小助手 你好"), "你好", [], now=TEST_NOW)
+    assert adapter.sent == [("1@chatroom", "@甲 这是回答")]
 
 
 def test_stale_question_is_not_answered(env):
@@ -79,9 +90,9 @@ def test_send_exception_is_recorded_as_send_failed(env, caplog):
 def test_long_reply_is_split_into_segments(env):
     env.llm.replies = ["答" * 1200]
     env.service.answer(msg("@小助手 你好"), "你好", [], now=TEST_NOW)
-    # 回答先按 max_reply_chars 截断到 800 字，加上「@甲 」后共 803 字，分成 500 + 303 两段
-    assert [len(text) for _, text in env.adapter.sent] == [500, 303]
-    assert env.adapter.sent[0][1].startswith("@甲 ")
+    # 回答先按 max_reply_chars 截断到 800 字，分成 500 + 300 两段
+    assert [len(text) for _, text in env.adapter.sent] == [500, 300]
+    assert env.adapter.sent[0][1].startswith("答")
 
 
 def test_quiet_hours_rechecked_right_before_send(tmp_path, db):

@@ -5,7 +5,7 @@ bot:
   nicknames_by_group: {}       # 按群 ID 覆盖昵称，例如 {"123@chatroom": "群里的名字"}
 qa:
   prefixes: ["问 ", "/ai"]     # 除 @ 以外的触发前缀
-  mention_asker: true
+  mention_asker: false          # 回复开头是否加「@提问者」；默认不加，避免误 @ 到其他人
   context_messages: 10
   anonymize_context: false
   max_question_age_minutes: 10

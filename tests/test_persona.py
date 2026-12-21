@@ -27,6 +27,7 @@ def test_render_empty_and_full_profile():
     for part in ("轻松", "哈哈", "偶尔用 😄", "两三句话", "废话", "嗨~"):
         assert part in text
     assert "严格遵守以上人设" in render_system_prompt("你是小助手", profile)
+    assert "只回答标记为「本次提问」" in render_system_prompt("你是小助手", profile)
 
 
 def test_context_roles_and_anonymization():

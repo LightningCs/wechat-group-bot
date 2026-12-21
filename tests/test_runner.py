@@ -85,7 +85,7 @@ def test_routes_sample_keyword_and_question(tmp_path, db):
     env.runner.startup()
     env.adapter.add(msg("吃了吗", seq=1), msg("服务器故障", seq=2), msg("@小助手 怎么回事", seq=3))
     assert env.runner.tick() == 3
-    assert env.adapter.sent == [("1@chatroom", "正在处理"), ("1@chatroom", "@甲 回答")]
+    assert env.adapter.sent == [("1@chatroom", "正在处理"), ("1@chatroom", "回答")]
     assert db.count_chat_samples_since(0) == 1
     # 冷却期内同一规则再次命中，不重复回复
     env.adapter.add(msg("又故障了", seq=4))
@@ -159,6 +159,6 @@ def test_failing_group_does_not_block_other_groups(tmp_path, db, caplog):
     env.evolver.should_run = lambda now: evolve_checks.append(now) or (False, "")
     with caplog.at_level(logging.ERROR, logger="wechat_group_bot.runner"):
         assert env.runner.tick() == 1
-    assert env.adapter.sent == [("2@chatroom", "@甲 回答")]
+    assert env.adapter.sent == [("2@chatroom", "回答")]
     assert "[runner] poll_failed group_id=1@chatroom" in caplog.text
     assert evolve_checks == [env.clock[0]]

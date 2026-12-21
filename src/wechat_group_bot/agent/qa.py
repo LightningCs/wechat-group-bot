@@ -54,7 +54,8 @@ class AnswerService:
         version = self._db.active_style_version()
         system_prompt = render_system_prompt(self._cfg.system_prompt_base, self._active_profile(version))
         messages = build_context_messages(context, self._cfg.anonymize_context)
-        messages.append({"role": "user", "content": question})
+        # 明确标出本次要回答的提问，避免模型把上下文里其他人的发言也当作问题逐条回应
+        messages.append({"role": "user", "content": f"【本次提问】{question}"})
         try:
             reply = self._llm.chat(system_prompt, messages)
         except Exception as exc:

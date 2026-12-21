@@ -227,7 +227,7 @@ def load_config(path: str | Path) -> Config:
         account=account,
         nicknames_by_group=_load_nicknames_by_group(raw),
         prefixes=tuple(str(p) for p in _get_opt(raw, ("qa", "prefixes"), [])),
-        mention_asker=bool(_get_opt(raw, ("qa", "mention_asker"), True)),
+        mention_asker=bool(_get_opt(raw, ("qa", "mention_asker"), False)),
         context_messages=int(_get_opt(raw, ("qa", "context_messages"), 10)),
         anonymize_context=bool(_get_opt(raw, ("qa", "anonymize_context"), False)),
         max_question_age_minutes=int(_get_opt(raw, ("qa", "max_question_age_minutes"), 10)),

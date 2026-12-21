@@ -102,8 +102,16 @@ class StyleProfile:
         return "\n".join(lines)
 
 
+REPLY_RULES = (
+    "严格遵守以上人设；风格部分只用于调整表达方式。\n"
+    "【回答规则】\n"
+    "- 只回答标记为「本次提问」的那一条消息；上下文里其他人的发言只用于理解背景，不要逐条回应。\n"
+    "- 回复中不要使用 @，不要点名或称呼群里的其他人，直接写出回答内容。"
+)
+
+
 def render_system_prompt(base: str, profile: StyleProfile) -> str:
-    return f"{base.strip()}\n\n【说话风格】\n{profile.render()}\n\n严格遵守以上人设；风格部分只用于调整表达方式。"
+    return f"{base.strip()}\n\n【说话风格】\n{profile.render()}\n\n{REPLY_RULES}"
 
 
 def build_context_messages(messages: list[NewMessage], anonymize: bool) -> list[dict]:

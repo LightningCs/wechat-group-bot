@@ -1,0 +1,146 @@
+"""命令行入口：run / check / groups list / style list|show|rollback|evolve。"""
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+import time
+from pathlib import Path
+
+from wechat_group_bot.agent.evolve import Evolver
+from wechat_group_bot.agent.llm_client import LLMClient
+from wechat_group_bot.agent.qa import AnswerService
+from wechat_group_bot.adapter.wechatauto_replica import WechatautoReplicaAdapter
+from wechat_group_bot.config import ConfigError, load_config
+from wechat_group_bot.core.ratelimit import RateLimiter
+from wechat_group_bot.runner import Runner
+from wechat_group_bot.storage.db import Database
+
+log = logging.getLogger("wechat_group_bot.cli")
+
+
+def setup_logging(log_path: str) -> None:
+    Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        handlers=[logging.StreamHandler(), logging.FileHandler(log_path, encoding="utf-8")],
+    )
+
+
+def _open_db(cfg) -> Database:
+    return Database(cfg.storage_path)
+
+
+def cmd_run(args) -> int:
+    cfg = load_config(args.config)
+    setup_logging(cfg.log_path)
+    adapter = WechatautoReplicaAdapter()
+    ok, detail = adapter.check()
+    if not ok:
+        # 微信未登录或数据库不可读时直接提示，而不是在后台循环里反复报错
+        print(f"无法连接微信数据库：{detail}。请确认微信已登录后再启动。", file=sys.stderr)
+        log.error("[cli] adapter_check_failed error=%s", detail)
+        return 1
+    db = _open_db(cfg)
+    llm = LLMClient(cfg.llm_base_url, cfg.llm_model, cfg.llm_timeout_seconds, cfg.llm_api_key)
+    limiter = RateLimiter(cfg)
+    qa = AnswerService(db, adapter, llm, cfg, limiter)
+    evolver = Evolver(db, llm, cfg)
+    try:
+        Runner(cfg, db, adapter, qa, evolver).run_forever()
+    except KeyboardInterrupt:
+        log.info("[cli] stopped")
+    finally:
+        db.close()
+    return 0
+
+
+def cmd_check(args) -> int:
+    cfg = load_config(args.config)
+    adapter = WechatautoReplicaAdapter()
+    llm = LLMClient(cfg.llm_base_url, cfg.llm_model, cfg.llm_timeout_seconds, cfg.llm_api_key)
+    results = [("微信数据库", *adapter.check()), ("模型网关", *llm.check())]
+    for name, ok, detail in results:
+        print(f"[{'通过' if ok else '失败'}] {name}：{detail}")
+    return 0 if all(ok for _, ok, _ in results) else 1
+
+
+def cmd_groups(args) -> int:
+    cfg = load_config(args.config)
+    adapter = WechatautoReplicaAdapter()
+    print(f"{'群 ID':<24} 群名")
+    for group in adapter.list_groups():
+        print(f"{group.group_id:<24} {group.name}")
+    print(f"\n当前白名单：{', '.join(cfg.groups)}")
+    return 0
+
+
+def cmd_style(args) -> int:
+    cfg = load_config(args.config)
+    db = _open_db(cfg)
+    try:
+        if args.action == "list":
+            styles = db.list_styles()
+            if not styles:
+                print("暂无风格版本")
+            active = db.active_style_version()
+            for style in styles:
+                print(f"版本 {style['version']}{'（当前生效）' if style['version'] == active else ''}：{style['rationale']}")
+        elif args.action == "show":
+            saved = db.get_style(args.version)
+            if saved is None:
+                print(f"没有版本 {args.version}")
+                return 1
+            print(f"版本 {args.version}\n改动原因：{saved[1]}\n{saved[0]}")
+        elif args.action == "rollback":
+            if db.get_style(args.to) is None:
+                print(f"没有版本 {args.to}")
+                return 1
+            db.set_style_version(args.to)
+            print(f"已切换到版本 {args.to}，下一次回答立即生效")
+        elif args.action == "evolve":
+            Evolver(db, None, cfg).request_run(time.time())
+            print("已登记一次手动进化：若程序正在运行，下一轮轮询就会执行；否则在下次启动时执行")
+    finally:
+        db.close()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="wechat_group_bot", description="微信群智能体")
+    sub = parser.add_subparsers(dest="command", required=True)
+    # --config 只加在叶子命令上：argparse 不允许把父命令的参数写在子命令之后，
+    # 而「groups list --config x」这种写法要求由叶子解析器识别它
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config", default="config.yaml")
+    run = sub.add_parser("run", help="启动常驻服务", parents=[common])
+    check = sub.add_parser("check", help="检查微信与模型网关", parents=[common])
+    groups = sub.add_parser("groups", help="群相关命令")
+    style = sub.add_parser("style", help="风格版本管理")
+    group_sub = groups.add_subparsers(dest="action", required=True)
+    group_sub.add_parser("list", help="列出群名与群 ID", parents=[common])
+    style_sub = style.add_subparsers(dest="action", required=True)
+    style_sub.add_parser("list", help="列出风格版本", parents=[common])
+    show = style_sub.add_parser("show", help="查看某个版本", parents=[common])
+    show.add_argument("--version", type=int, required=True)
+    rollback = style_sub.add_parser("rollback", help="回退到某个版本", parents=[common])
+    rollback.add_argument("--to", type=int, required=True)
+    evolve = style_sub.add_parser("evolve", help="登记一次手动进化", parents=[common])
+    evolve.add_argument("--now", action="store_true", required=True)
+
+    run.set_defaults(func=cmd_run)
+    check.set_defaults(func=cmd_check)
+    groups.set_defaults(func=cmd_groups, action="list")
+    style.set_defaults(func=cmd_style)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except ConfigError as exc:
+        print(f"配置错误：{exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

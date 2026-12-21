@@ -1240,7 +1240,7 @@ git commit -m "feat: 触发判断、关键词匹配与消息路由"
 
 **Files:**
 - Create: `src/wechat_group_bot/adapter/__init__.py`（空文件）, `src/wechat_group_bot/adapter/base.py`, `src/wechat_group_bot/adapter/fake.py`, `src/wechat_group_bot/agent/__init__.py`（空文件）, `src/wechat_group_bot/agent/persona.py`
-- Test: `tests/test_persona.py`
+- Test: `tests/test_persona.py`, `tests/test_fake_adapter.py`
 
 - [ ] **Step 1: 写失败测试**
 
@@ -1502,11 +1502,36 @@ def build_context_messages(messages: list[NewMessage], anonymize: bool) -> list[
 Run: `uv run pytest tests/test_persona.py -v`
 Expected: 3 个测试全部 PASS。
 
+Run: `uv run pytest tests/test_fake_adapter.py -v`
+Expected: 1 个测试 PASS（假接入层被后续任务的测试依赖，需要有自己的测试）。
+
 - [ ] **Step 6: Commit**
 
 ```bash
-git add src/wechat_group_bot/adapter src/wechat_group_bot/agent tests/test_persona.py
+git add src/wechat_group_bot/adapter src/wechat_group_bot/agent tests/test_persona.py tests/test_fake_adapter.py
 git commit -m "feat: 接入层接口、假接入层与风格档案"
+```
+
+`tests/test_fake_adapter.py` 内容：
+
+```python
+"""假接入层自身的行为测试：后续任务的测试都依赖它，先保证它本身是正确的。"""
+from tests.helpers import msg
+from wechat_group_bot.adapter.fake import FakeAdapter
+from wechat_group_bot.models import GroupInfo
+
+
+def test_fake_adapter_behaviour():
+    adapter = FakeAdapter()
+    adapter.add(msg("三", seq=3), msg("一", seq=1), msg("二", seq=2))
+    assert adapter.list_groups() == [GroupInfo("1@chatroom", "群1@chatroom")]
+    assert [m.sort_seq for m in adapter.recent_messages("1@chatroom", 2)] == [2, 3]
+    assert [m.sort_seq for m in adapter.messages_after("1@chatroom", 1, 10)] == [2, 3]
+    assert adapter.recent_messages("1@chatroom", 0) == []
+    assert adapter.send_text("1@chatroom", "hi").ok
+    assert adapter.sent == [("1@chatroom", "hi")]
+    adapter.send_should_fail = True
+    assert not adapter.send_text("1@chatroom", "again").ok
 ```
 
 ---
@@ -2905,7 +2930,7 @@ uv run python -m wechat_group_bot style evolve --now
 - [ ] **Step 2: 运行全部单元测试**
 
 Run: `uv run pytest -v`
-Expected: 全部 PASS（`test_config.py` 9 个、`test_db.py` 5 个、`test_ratelimit.py` 4 个、`test_core.py` 6 个、`test_persona.py` 3 个、`test_qa.py` 7 个、`test_evolve.py` 4 个、`test_runner.py` 6 个、`test_adapter.py` 5 个、`test_cli.py` 2 个，共 51 个）。
+Expected: 全部 PASS（`test_config.py` 9 个、`test_db.py` 5 个、`test_ratelimit.py` 4 个、`test_core.py` 6 个、`test_persona.py` 3 个、`test_fake_adapter.py` 1 个、`test_qa.py` 7 个、`test_evolve.py` 4 个、`test_runner.py` 6 个、`test_adapter.py` 5 个、`test_cli.py` 2 个，共 52 个）。
 
 - [ ] **Step 3: 端到端手工验证（需要一个只含闲置账号与主账号的测试群）**
 

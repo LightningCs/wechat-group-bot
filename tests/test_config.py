@@ -190,3 +190,39 @@ def test_account_can_be_pinned_explicitly(tmp_path):
     data = _base()
     data["bot"]["account"] = "wxid_abc123_14e2"
     assert load_config(_write(tmp_path, data)).account == "wxid_abc123_14e2"
+
+
+def test_attachment_settings_have_defaults_and_can_be_overridden(tmp_path):
+    cfg = load_config(_write(tmp_path, _base()))
+    assert cfg.llm_vision_model == ""  # 留空：带图片的请求也用 llm.model
+    assert cfg.media_dir == "data/media"
+    assert (cfg.attachment_lookback_messages, cfg.attachment_max_age_minutes, cfg.attachment_max_chars) == (3, 5, 8000)
+    data = _base()
+    data["llm"]["vision_model"] = " vision-x "
+    data["qa"] = {"attachment_lookback_messages": 1, "attachment_max_age_minutes": 0, "attachment_max_chars": 500}
+    data["storage"] = {"media_dir": "D:/wechat/media"}
+    cfg = load_config(_write(tmp_path, data))
+    assert cfg.llm_vision_model == "vision-x"
+    assert cfg.media_dir == "D:/wechat/media"
+    assert (cfg.attachment_lookback_messages, cfg.attachment_max_age_minutes, cfg.attachment_max_chars) == (1, 0, 500)
+
+
+@pytest.mark.parametrize("field", [
+    "attachment_lookback_messages", "attachment_max_age_minutes", "attachment_max_chars",
+])
+@pytest.mark.parametrize("value", [-1, 1.5, "abc", True])
+def test_invalid_attachment_settings_are_rejected(tmp_path, field, value):
+    # 三个附件参数都是计数或时长：负数没有意义，带小数的值若放行会被 int() 悄悄截断
+    data = _base()
+    data["qa"] = {field: value}
+    with pytest.raises(ConfigError, match=f"qa.{field}"):
+        load_config(_write(tmp_path, data))
+
+
+@pytest.mark.parametrize("value", ["", "  "])
+def test_empty_media_dir_is_rejected(tmp_path, value):
+    # 下载目录留空时，库会把附件写进它自己的默认目录（用户文档目录），与配置里的 storage 路径不在一处
+    data = _base()
+    data["storage"] = {"media_dir": value}
+    with pytest.raises(ConfigError, match="storage.media_dir"):
+        load_config(_write(tmp_path, data))

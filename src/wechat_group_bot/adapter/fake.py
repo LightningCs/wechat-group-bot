@@ -11,6 +11,8 @@ class FakeAdapter:
         self.send_should_fail = False
         # 成功发送达到这个次数后，之后的发送一律失败（None 表示不限制）；用于模拟分段回复发到一半失败
         self.fail_after_sends: int | None = None
+        # 媒体消息对应的本地文件 {(群 ID, sort_seq): 路径}；没有登记的消息视为下载不到
+        self.attachments: dict[tuple[str, int], str] = {}
         self._ok_sends = 0
 
     def add(self, *messages: NewMessage) -> None:
@@ -36,3 +38,9 @@ class FakeAdapter:
             return SendResult(False, "模拟发送失败")
         self._ok_sends += 1
         return SendResult(True)
+
+    def download_image(self, msg):
+        return self.attachments.get((msg.group_id, msg.sort_seq))
+
+    def download_file(self, msg):
+        return self.attachments.get((msg.group_id, msg.sort_seq))

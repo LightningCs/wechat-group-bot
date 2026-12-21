@@ -1,5 +1,7 @@
 """测试共用的配置与消息构造函数。"""
+import base64
 from datetime import datetime
+from types import SimpleNamespace
 
 import yaml
 
@@ -46,3 +48,27 @@ class FakeLLM:
         if self.error is not None:
             raise self.error
         return self.replies.pop(0)
+
+
+def image_part(data: bytes, mime: str = "image/png") -> dict:
+    """按 OpenAI 兼容接口的格式表示一张图片（data URL），用于断言模型客户端收到的消息结构。"""
+    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode()}"}}
+
+
+def install_fake_gateway(monkeypatch) -> list[dict]:
+    """用记录参数的假模型网关替换 openai.OpenAI，返回它收到的每次请求参数。"""
+    import openai
+
+    calls: list[dict] = []
+
+    class Completions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+    class Gateway:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=Completions())
+
+    monkeypatch.setattr(openai, "OpenAI", Gateway)
+    return calls

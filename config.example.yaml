@@ -10,6 +10,11 @@ qa:
   anonymize_context: false
   max_question_age_minutes: 10
   max_reply_chars: 800
+  # 提问附带附件：在提问之前的最近 attachment_lookback_messages 条消息里，查找距提问不超过
+  # attachment_max_age_minutes 分钟的图片与文件，各取最近的一个，随问题一起交给模型
+  attachment_lookback_messages: 3
+  attachment_max_age_minutes: 5
+  attachment_max_chars: 8000      # 文件最多附带开头多少个字；支持 txt、md、csv、json、pdf、docx
 # 白名单群 ID，用 `groups list` 查询。
 # 发消息时程序按群名打开微信会话：群名由群 ID 从微信的群列表里查出（即 `groups list` 显示的群名），
 # 查不到群名时才退回用群 ID；所以这里只填群 ID，不需要填群名
@@ -18,6 +23,8 @@ keywords: []                   # 规则格式见设计文档第 10 节
 llm:
   base_url: "http://127.0.0.1:3425/v1"
   model: "auto/deepseek-v4.1-flash-1214"
+  # 带图片的提问使用的模型（需要支持看图）；留空时使用上面的 model
+  vision_model: ""
   timeout_seconds: 60
   api_key: ""
 evolve:
@@ -41,6 +48,7 @@ limit:
   quiet_hours: "23:00-08:00"
 storage:
   path: "data/bot.db"
+  media_dir: "data/media"         # 提问附带的图片、文件下载到这里
   chat_sample_retention_days: 30
   keyword_hit_retention_days: 30
   qa_retention_days: 90         # 问答记录保留天数，每次风格进化结束时清理过期的记录

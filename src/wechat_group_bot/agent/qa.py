@@ -1,8 +1,11 @@
 """问答流程、关键词回复生成，以及统一的发送流程。"""
 from __future__ import annotations
 
+import base64
 import logging
+import threading
 import time
+from pathlib import Path
 from typing import Callable
 
 from wechat_group_bot.adapter.base import WeChatAdapter
@@ -11,8 +14,9 @@ from wechat_group_bot.agent.persona import StyleProfile, build_context_messages,
 from wechat_group_bot.config import Config, KeywordRule
 from wechat_group_bot.core.ratelimit import RateLimiter
 from wechat_group_bot.core.trigger import is_stale
-from wechat_group_bot.models import NewMessage
+from wechat_group_bot.models import FILE_MSG, IMAGE_MSG, NewMessage
 from wechat_group_bot.storage.db import Database
+from wechat_group_bot.utils.documents import extract_text
 from wechat_group_bot.utils.text import split_text
 
 log = logging.getLogger("wechat_group_bot.qa")
@@ -25,6 +29,26 @@ LLM_FAILED = "llm_failed"
 SEND_FAILED = "send_failed"
 
 SEGMENT_CHARS = 500
+
+
+# 附件处理（下载、解析）的最长等待时间。主循环是单线程的：附件处理得再久，也不能让轮询一直停在这里
+ATTACHMENT_TIMEOUT_SECONDS = 60
+ATTACHMENT_LABEL = "附件内容（节选）："
+# 模型网关能识别的图片格式。库解密不出这些格式时会把原始数据存成 .wxgf 等文件，模型看不了，这样的图片不发送
+_IMAGE_MIME_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif"}
+
+
+def _nearest_attachments(question: NewMessage, context: list[NewMessage], lookback: int,
+                         max_age_minutes: int) -> tuple[NewMessage | None, NewMessage | None]:
+    """提问之前的最近 lookback 条消息里，距提问不超过 max_age 分钟的图片与文件，各取离提问最近的一个。
+
+    新旧按消息的发送时间计算，而不是按当前时间：停机后补答时，附件算不算「刚发的」只取决于它与提问的先后。
+    """
+    # lookback 为 0 表示不附带附件。不能直接写 context[-lookback:]：切片 [-0:] 会取到全部
+    window = context[-lookback:] if lookback > 0 else []
+    fresh = [m for m in window if question.msg_time - m.msg_time <= max_age_minutes * 60]
+    return (next((m for m in reversed(fresh) if m.msg_type == IMAGE_MSG), None),
+            next((m for m in reversed(fresh) if m.msg_type == FILE_MSG), None))
 
 
 class AnswerService:
@@ -43,7 +67,10 @@ class AnswerService:
 
     # ---- 问答 ----
     def answer(self, msg: NewMessage, question: str, context: list[NewMessage], now: float) -> str:
-        """处理一条提问，返回写入 qa_log 的状态。"""
+        """处理一条提问，返回写入 qa_log 的状态。
+
+        提问之前紧挨着的图片与文件会随问题一并交给模型；附件拿不到时照常只回答文字。
+        """
         if is_stale(msg, now, self._cfg.max_question_age_minutes):
             return self._record(msg, question, "", 0, SKIPPED_STALE)
         allowed, reason = self._limiter.check(msg.group_id, now)
@@ -55,7 +82,7 @@ class AnswerService:
         system_prompt = render_system_prompt(self._cfg.system_prompt_base, self._active_profile(version))
         messages = build_context_messages(context, self._cfg.anonymize_context)
         # 明确标出本次要回答的提问，避免模型把上下文里其他人的发言也当作问题逐条回应
-        messages.append({"role": "user", "content": f"【本次提问】{question}"})
+        messages.append({"role": "user", "content": self._question_content(msg, question, context)})
         try:
             reply = self._llm.chat(system_prompt, messages)
         except Exception as exc:
@@ -72,6 +99,84 @@ class AnswerService:
             status = SKIPPED_QUIET if send_status == "quiet" else SEND_FAILED
             return self._record(msg, question, reply, version, status)
         return self._record(msg, question, reply, version, ANSWERED)
+
+    # ---- 提问附带的附件 ----
+    def _question_content(self, msg: NewMessage, question: str, context: list[NewMessage]) -> str | list[dict]:
+        """组装本次提问的内容：纯文本；带图片时是「文字 + 图片」的多段内容，与问题放进同一条 user 消息。"""
+        image_url, file_text = self._prepare_attachments(msg, context)
+        text = f"【本次提问】{question}"
+        if file_text:
+            text = f"{text}\n{ATTACHMENT_LABEL}\n{file_text}"
+        if image_url is None:
+            return text
+        return [{"type": "text", "text": text},
+                {"type": "image_url", "image_url": {"url": image_url}}]
+
+    def _prepare_attachments(self, msg: NewMessage, context: list[NewMessage]) -> tuple[str | None, str]:
+        """下载并解析提问附带的图片与文件，返回 (图片的 data URL, 文件文本)；没有可用附件时为 (None, 空串)。
+
+        附件处理在后台线程里进行，最多等待 ATTACHMENT_TIMEOUT_SECONDS 秒。超时就不再等：
+        这段时间里已经准备好的附件照常带上，其余的放弃，照常只回答文字问题。
+        """
+        image_msg, file_msg = _nearest_attachments(
+            msg, context, self._cfg.attachment_lookback_messages, self._cfg.attachment_max_age_minutes)
+        outcome: dict[str, str] = {}
+
+        def handle(kind: str, media: NewMessage, prepare: Callable[[NewMessage], str | None]) -> None:
+            """准备一个附件：出错或拿不到内容只放弃这一个附件，不影响另一个附件和文字回答。"""
+            try:
+                result = prepare(media)
+            except Exception as exc:
+                # 接入层已经兜住下载本身的异常；这里兜住其余环节（读文件、解析文件）的异常，并留下带业务键的日志
+                log.error("[qa] attachment_failed kind=%s group_id=%s sort_seq=%s error=%s: %s",
+                          kind, media.group_id, media.sort_seq, type(exc).__name__, exc)
+                return
+            if result:
+                outcome[kind] = result
+
+        def work() -> None:
+            if image_msg is not None:
+                handle("image", image_msg, self._image_data_url)
+            if file_msg is not None:
+                handle("file", file_msg, self._file_text)
+
+        if image_msg is None and file_msg is None:
+            return None, ""
+        # 守护线程：下载卡住时线程无法强行终止，只能让它在后台自然结束（结果不再采用），也不能拖住进程退出
+        worker = threading.Thread(target=work, name="attachment", daemon=True)
+        worker.start()
+        worker.join(ATTACHMENT_TIMEOUT_SECONDS)
+        if worker.is_alive():
+            log.warning("[qa] attachment_timeout group_id=%s sort_seq=%s seconds=%s",
+                        msg.group_id, msg.sort_seq, ATTACHMENT_TIMEOUT_SECONDS)
+        return outcome.get("image"), outcome.get("file", "")
+
+    def _download(self, kind: str, media: NewMessage, download: Callable[[NewMessage], str | None]) -> str | None:
+        """下载一个附件并返回本地路径；接入层没有给出路径（如微信还没把它下载到本机）时记录并返回 None。"""
+        path = download(media)
+        if path is None:
+            log.info("[qa] attachment_unavailable kind=%s group_id=%s sort_seq=%s",
+                     kind, media.group_id, media.sort_seq)
+        return path
+
+    def _image_data_url(self, media: NewMessage) -> str | None:
+        """把图片消息下载下来并转成可随请求发送的 data URL；下载不到或格式模型无法识别时返回 None。"""
+        path = self._download("image", media, self._adapter.download_image)
+        if path is None:
+            return None
+        mime = _IMAGE_MIME_TYPES.get(Path(path).suffix.lower())
+        if mime is None:
+            log.info("[qa] attachment_unsupported_format kind=image group_id=%s sort_seq=%s path=%s",
+                     media.group_id, media.sort_seq, path)
+            return None
+        return f"data:{mime};base64,{base64.b64encode(Path(path).read_bytes()).decode()}"
+
+    def _file_text(self, media: NewMessage) -> str | None:
+        """把文件消息下载下来并提取开头的文本；下载不到或提取不出内容时返回 None。"""
+        path = self._download("file", media, self._adapter.download_file)
+        if path is None:
+            return None
+        return extract_text(path, self._cfg.attachment_max_chars).strip() or None
 
     # ---- 关键词（llm 类型规则）----
     def generate_keyword_reply(self, msg: NewMessage, rule: KeywordRule, now: float) -> str | None:

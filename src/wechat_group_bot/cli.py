@@ -55,7 +55,12 @@ def _open_db(cfg) -> Database:
 
 def _adapter_for(cfg) -> WechatautoReplicaAdapter:
     # 配置了 bot.account 就只读写该账号的数据目录；留空时交给库自动识别
-    return WechatautoReplicaAdapter(account=cfg.account or None)
+    return WechatautoReplicaAdapter(account=cfg.account or None, media_dir=cfg.media_dir)
+
+
+def _llm_for(cfg) -> LLMClient:
+    return LLMClient(cfg.llm_base_url, cfg.llm_model, cfg.llm_timeout_seconds, cfg.llm_api_key,
+                     cfg.llm_vision_model)
 
 
 def cmd_run(args) -> int:
@@ -69,7 +74,7 @@ def cmd_run(args) -> int:
         log.error("[cli] adapter_check_failed error=%s", detail)
         return 1
     db = _open_db(cfg)
-    llm = LLMClient(cfg.llm_base_url, cfg.llm_model, cfg.llm_timeout_seconds, cfg.llm_api_key)
+    llm = _llm_for(cfg)
     limiter = RateLimiter(cfg)
     qa = AnswerService(db, adapter, llm, cfg, limiter)
     evolver = Evolver(db, llm, cfg)
@@ -86,7 +91,7 @@ def cmd_run(args) -> int:
 def cmd_check(args) -> int:
     cfg = load_config(args.config)
     adapter = _adapter_for(cfg)
-    llm = LLMClient(cfg.llm_base_url, cfg.llm_model, cfg.llm_timeout_seconds, cfg.llm_api_key)
+    llm = _llm_for(cfg)
     results = [("微信数据库", *adapter.check()), ("模型网关", *llm.check())]
     for name, ok, detail in results:
         print(f"[{'通过' if ok else '失败'}] {name}：{detail}")

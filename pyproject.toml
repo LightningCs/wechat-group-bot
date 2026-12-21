@@ -8,6 +8,7 @@ dependencies = [
   "openai>=1.0",
   "pyyaml>=6.0",
   "croniter>=6.0",
+  "pypdf>=7.4.2",
 ]
 
 [dependency-groups]

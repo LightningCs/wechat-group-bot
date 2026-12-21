@@ -17,6 +17,7 @@ from croniter import CroniterBadDateError, croniter
 GROUP_ID_RE = re.compile(r"^\d+@chatroom$")
 DEFAULT_LLM_BASE_URL = "http://127.0.0.1:3425/v1"
 DEFAULT_EVOLVE_CRON = "0 * * * *"
+DEFAULT_MEDIA_DIR = "data/media"
 
 
 class ConfigError(ValueError):
@@ -55,12 +56,16 @@ class Config:
     anonymize_context: bool
     max_question_age_minutes: int
     max_reply_chars: int
+    attachment_lookback_messages: int
+    attachment_max_age_minutes: int
+    attachment_max_chars: int
     groups: tuple[str, ...]
     keywords: tuple[KeywordRule, ...]
     llm_base_url: str
     llm_model: str
     llm_timeout_seconds: int
     llm_api_key: str
+    llm_vision_model: str
     evolve_cron: str
     evolve_chat_samples: int
     evolve_qa_samples: int
@@ -74,6 +79,7 @@ class Config:
     poll_interval_seconds: int
     poll_batch_size: int
     storage_path: str
+    media_dir: str
     chat_sample_retention_days: int
     keyword_hit_retention_days: int
     qa_retention_days: int
@@ -244,6 +250,10 @@ def load_config(path: str | Path) -> Config:
     if keep < 1:
         raise ConfigError("evolve.keep_versions: 必须 ≥ 1")
     start, end = _parse_quiet_hours(_get_opt(raw, ("limit", "quiet_hours"), "23:00-08:00"))
+    media_dir = str(_get_opt(raw, ("storage", "media_dir"), DEFAULT_MEDIA_DIR)).strip()
+    if not media_dir:
+        # 下载目录留空时，库会把附件写进它自带的默认目录（用户文档目录），与 storage.path 不在一处，出了问题难以排查
+        raise ConfigError("storage.media_dir: 不能为空")
     return Config(
         nickname=nickname,
         account=account,
@@ -254,12 +264,20 @@ def load_config(path: str | Path) -> Config:
         anonymize_context=bool(_get_opt(raw, ("qa", "anonymize_context"), False)),
         max_question_age_minutes=int(_get_opt(raw, ("qa", "max_question_age_minutes"), 10)),
         max_reply_chars=int(_get_opt(raw, ("qa", "max_reply_chars"), 800)),
+        # 三个附件参数都是条数、时长或字数：负数没有意义，带小数的值若放行会被悄悄截断
+        attachment_lookback_messages=_parse_non_negative_int(
+            _get_opt(raw, ("qa", "attachment_lookback_messages"), 3), "qa.attachment_lookback_messages"),
+        attachment_max_age_minutes=_parse_non_negative_int(
+            _get_opt(raw, ("qa", "attachment_max_age_minutes"), 5), "qa.attachment_max_age_minutes"),
+        attachment_max_chars=_parse_non_negative_int(
+            _get_opt(raw, ("qa", "attachment_max_chars"), 8000), "qa.attachment_max_chars"),
         groups=tuple(str(g) for g in groups_raw),
         keywords=_load_rules(_get_opt(raw, ("keywords",), [])),
         llm_base_url=str(_get_opt(raw, ("llm", "base_url"), DEFAULT_LLM_BASE_URL)),
         llm_model=str(_get(raw, "llm", "model")),
         llm_timeout_seconds=int(_get_opt(raw, ("llm", "timeout_seconds"), 60)),
         llm_api_key=str(_get_opt(raw, ("llm", "api_key"), "")),
+        llm_vision_model=str(_get_opt(raw, ("llm", "vision_model"), "") or "").strip(),
         evolve_cron=evolve_cron,
         evolve_chat_samples=int(_get_opt(raw, ("evolve", "chat_samples"), 200)),
         evolve_qa_samples=int(_get_opt(raw, ("evolve", "qa_samples"), 50)),
@@ -273,6 +291,7 @@ def load_config(path: str | Path) -> Config:
         poll_interval_seconds=int(_get_opt(raw, ("poll", "interval_seconds"), 3)),
         poll_batch_size=int(_get_opt(raw, ("poll", "batch_size"), 30)),
         storage_path=str(_get_opt(raw, ("storage", "path"), "data/bot.db")),
+        media_dir=media_dir,
         chat_sample_retention_days=int(_get_opt(raw, ("storage", "chat_sample_retention_days"), 30)),
         keyword_hit_retention_days=int(_get_opt(raw, ("storage", "keyword_hit_retention_days"), 30)),
         qa_retention_days=_parse_non_negative_int(

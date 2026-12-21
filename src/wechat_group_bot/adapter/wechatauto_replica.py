@@ -23,6 +23,8 @@ FILE_APPMSG_TYPE = "6"
 # 带 DOCTYPE / ENTITY 的 XML 不解析：正文来自群成员，实体展开可能耗尽内存
 _DOCTYPE_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)", re.IGNORECASE)
 
+DEFAULT_MEDIA_DIR = "data/media"
+
 # 批次上限切在一组重复 sort_seq 中间时，重新取整组所用的大上限
 TIE_OVERFETCH = 5000
 
@@ -38,6 +40,13 @@ def _load_gui_factory() -> Callable[[int], object]:
     from wechatauto.guia import WeChatGUI  # 延迟导入：单元测试不依赖真实库
 
     return lambda hwnd: WeChatGUI(hwnd=hwnd)
+
+
+def _load_media_downloader() -> type:
+    """返回库的媒体下载器类型。"""
+    from wechatauto import MediaDownloader  # 延迟导入：单元测试不依赖真实库
+
+    return MediaDownloader
 
 
 def list_detected_accounts() -> list[dict]:
@@ -104,8 +113,10 @@ def _extract_account_wxid(pid: int) -> str:
 
 
 class WechatautoReplicaAdapter:
-    def __init__(self, account: str | None = None):
+    def __init__(self, account: str | None = None, media_dir: str = DEFAULT_MEDIA_DIR):
         self._account = account
+        # 下载的图片、文件存放在这里（来自配置 storage.media_dir）
+        self._media_dir = media_dir
         self._db = None
         self._self_id = ""
         self._names: dict[str, str] = {}
@@ -169,6 +180,23 @@ class WechatautoReplicaAdapter:
         if detail is None and isinstance(response, dict):
             detail = response.get("message")
         return SendResult(ok, "" if ok else str(detail or response))
+
+    def download_image(self, msg: NewMessage) -> str | None:
+        """下载图片消息并解密成常见图片格式，返回落盘路径；下载不到时返回 None。
+
+        本机有哪一档就用哪一档（原图 > 压缩版 > 缩略图）：原图只有点过「查看原图」才会存在，不能只认它。
+        """
+        return self._download(
+            "image", msg,
+            lambda media: media.download_image(msg.group_id, msg.local_id, save_dir=self._media_dir,
+                                               tier="best", shard=msg.shard or None))
+
+    def download_file(self, msg: NewMessage) -> str | None:
+        """下载文件消息（从微信的文件缓存里复制出来），返回落盘路径；下载不到时返回 None。"""
+        return self._download(
+            "file", msg,
+            lambda media: media.download_file(msg.group_id, msg.local_id, save_dir=self._media_dir,
+                                              shard=msg.shard or None))
 
     def _deliver(self, text: str, target: str) -> object:
         """把文本发到指定会话。
@@ -305,6 +333,25 @@ class WechatautoReplicaAdapter:
         self._db = None
         self._self_id = ""
         self._names = {}
+
+    def _download(self, kind: str, msg: NewMessage, download: Callable[[object], str | None]) -> str | None:
+        """把一条媒体消息的附件下载到 media_dir，返回落盘路径；下载不到或出错时返回 None。
+
+        下载失败只影响这一个附件（问答会退回成只回答文字），所以不向外抛异常。
+        也不清空数据库连接缓存：失败的原因通常在附件本身（如微信还没把它下载到本机），与连接是否有效无关。
+        """
+        try:
+            # 每次按当前的数据库连接新建下载器：连接失效重连后，缓存的下载器会一直拿着失效的连接
+            downloader = _load_media_downloader()(self._ensure(), save_dir=self._media_dir)
+            path = download(downloader)
+        except Exception as exc:
+            log.error("[adapter] media_download_failed kind=%s group_id=%s local_id=%s shard=%s error=%s: %s",
+                      kind, msg.group_id, msg.local_id, msg.shard, type(exc).__name__, exc)
+            return None
+        if path is None:
+            log.info("[adapter] media_unavailable kind=%s group_id=%s local_id=%s shard=%s",
+                     kind, msg.group_id, msg.local_id, msg.shard)
+        return path
 
     def _to_message(self, group_id: str, row: dict) -> NewMessage:
         content = str(row.get("content") or "")

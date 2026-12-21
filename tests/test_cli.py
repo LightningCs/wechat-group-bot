@@ -3,8 +3,10 @@ from logging.handlers import RotatingFileHandler
 
 import yaml
 
-from tests.helpers import BASE_CONFIG
+from tests.helpers import BASE_CONFIG, install_fake_gateway
+from wechat_group_bot import cli
 from wechat_group_bot.cli import main, setup_logging
+from wechat_group_bot.config import load_config
 from wechat_group_bot.storage.db import Database
 
 
@@ -107,3 +109,17 @@ def test_log_handlers_survive_root_logger_being_cleared(tmp_path, capsys):
     assert "[runner] after_root_cleared" in log_text
     # 控制台输出且只输出一次：本程序的日志不再转发到根记录器
     assert capsys.readouterr().err.count("[runner] after_root_cleared") == 1
+
+
+def test_attachment_settings_reach_adapter_and_llm(tmp_path, monkeypatch):
+    # 这两项配置只在命令行入口处传递：漏传不会报错，但附件会下载到库的默认目录、带图片的请求会发错模型
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(
+        {**BASE_CONFIG, "llm": {"model": "m1", "vision_model": "v1"}, "storage": {"media_dir": "tmp_media"}},
+        allow_unicode=True), encoding="utf-8")
+    cfg = load_config(path)
+    assert cli._adapter_for(cfg)._media_dir == "tmp_media"
+    calls = install_fake_gateway(monkeypatch)
+    cli._llm_for(cfg).chat("人设", [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}])
+    assert [call["model"] for call in calls] == ["v1"]

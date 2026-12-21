@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.helpers import msg
 from wechat_group_bot.adapter import wechatauto_replica as adapter_module
 from wechat_group_bot.adapter.wechatauto_replica import TIE_OVERFETCH, WechatautoReplicaAdapter
 from wechat_group_bot.models import GroupInfo
@@ -303,3 +304,66 @@ def test_pinned_account_without_window_fails(adapter, monkeypatch):
     monkeypatch.setattr(adapter_module, "_extract_account_wxid", lambda pid: "wxid_other")
     result = adapter.send_text("1@chatroom", "hi")
     assert not result.ok and "微信主窗口" in result.error
+
+
+@pytest.fixture
+def media(monkeypatch):
+    """用假的下载器替换真实库的 MediaDownloader。
+
+    calls 记录每次下载的参数；paths 指定某个 (类别, local_id) 的结果：路径表示下载成功，
+    没登记表示本机没有这份文件（库返回 None），登记为异常则模拟库在下载时抛出异常。
+    """
+    state = SimpleNamespace(calls=[], paths={})
+
+    class FakeMediaDownloader:
+        def __init__(self, db, save_dir=None, **kwargs):
+            pass
+
+        def _download(self, kind, user, local_id, save_dir, *rest):
+            state.calls.append((kind, user, local_id, save_dir, *rest))
+            result = state.paths.get((kind, local_id))
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        def download_image(self, user, local_id, save_dir=None, aes_key=None, xor_key=None, tier=None, shard=None):
+            return self._download("image", user, local_id, save_dir, tier, shard)
+
+        def download_file(self, user, local_id, save_dir=None, shard=None):
+            return self._download("file", user, local_id, save_dir, shard)
+
+    monkeypatch.setattr(adapter_module, "_load_media_downloader", lambda: FakeMediaDownloader)
+    return state
+
+
+def test_media_downloads_address_the_message_by_row_identity(adapter, media):
+    # 下载要靠 (群 ID, local_id, shard) 回查原消息：local_id 在不同分片之间会重复，所以必须把 shard 一起传给库；
+    # 下载目录取自 storage.media_dir
+    adapter._media_dir = "data/media"
+    image = msg("", msg_type="图片", local_id=7, shard="message_0")
+    file = msg("周报.pdf", msg_type="文件", local_id=7, shard="message_1")
+    media.paths = {("image", 7): "data/media/1@chatroom_7_h.jpg", ("file", 7): "data/media/abc/1@chatroom_7_周报.pdf"}
+    assert adapter.download_image(image) == "data/media/1@chatroom_7_h.jpg"
+    assert adapter.download_file(file) == "data/media/abc/1@chatroom_7_周报.pdf"
+    # 图片按「本机有什么就用什么」取档（原图 > 压缩版 > 缩略图）
+    assert media.calls == [("image", "1@chatroom", 7, "data/media", "best", "message_0"),
+                           ("file", "1@chatroom", 7, "data/media", "message_1")]
+
+
+def test_media_download_without_shard_passes_none(adapter, media):
+    # 库的 shard 参数默认是 None：消息行没有分片信息时按 None 传，而不是空串
+    adapter.download_image(msg("", msg_type="图片", local_id=3))
+    assert media.calls == [("image", "1@chatroom", 3, "data/media", "best", None)]
+
+
+def test_media_download_failure_returns_none(adapter, media, caplog):
+    # 下载失败（库抛出异常）或本机没有这份文件（库返回 None）都不能让问答流程中断：返回 None 并留下带业务键的日志
+    media.paths = {("image", 7): RuntimeError("图片密钥不存在")}  # local_id 为 8 的文件没有登记
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.adapter"):
+        assert adapter.download_image(msg("", msg_type="图片", local_id=7, shard="message_0")) is None
+        assert adapter.download_file(msg("周报.pdf", msg_type="文件", local_id=8)) is None
+    assert "[adapter] media_download_failed kind=image group_id=1@chatroom local_id=7 shard=message_0" in caplog.text
+    assert "图片密钥不存在" in caplog.text
+    assert "[adapter] media_unavailable kind=file group_id=1@chatroom local_id=8" in caplog.text
+    # 下载失败的原因在媒体文件本身，与数据库连接是否有效无关：不清空缓存的连接
+    assert adapter._db is not None

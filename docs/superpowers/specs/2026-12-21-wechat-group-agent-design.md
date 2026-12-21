@@ -139,7 +139,7 @@ class WeChatAdapter(Protocol):
 |---|---|---|
 | `message_cursor` | `group_id`、`last_sort_seq`、`updated_at` | 每个群已处理到的位置 |
 | `qa_log` | `id`、`group_id`、`asker_name`、`question`、`answer`、`style_version`、`status`、`created_at` | 问答记录；`status` 取值为 `answered`（已发出回复）、`skipped_rate_limit`、`skipped_quiet`、`skipped_stale`、`llm_failed`、`send_failed` |
-| `keyword_hit` | `id`、`group_id`、`rule_id`、`sort_seq`、`replied`、`created_at` | 关键词命中记录，用于冷却判断 |
+| `keyword_hit` | `id`、`group_id`、`rule_id`、`sort_seq`、`replied`、`replied_at`、`created_at` | 关键词命中记录；`replied_at` 记录实际回复的时间，用于冷却判断 |
 | `style_profile` | `version`、`profile_json`、`rationale`、`created_at` | 风格档案历史版本 |
 | `settings` | `key`、`value` | 当前生效的风格版本号等；每次组装提示词时都从这里读取，回退后无需重启 |
 | `chat_sample` | `id`、`group_id`、`sender_alias`、`text`、`msg_time`、`created_at` | 群聊样本（昵称已替换为编号） |

@@ -45,6 +45,7 @@ class KeywordRule:
 @dataclass(frozen=True)
 class Config:
     nickname: str
+    account: str
     nicknames_by_group: dict[str, str]
     prefixes: tuple[str, ...]
     mention_asker: bool
@@ -205,6 +206,8 @@ def load_config(path: str | Path) -> Config:
     if not nickname:
         # 空昵称会让触发词退化成单独的「@」，任何带 @ 的消息都会被当成提问
         raise ConfigError("bot.nickname: 不能为空")
+    # 多个微信同时登录时，库自动选择的账号可能不是智能体所用账号；这里允许显式指定账号目录名
+    account = str(_get_opt(raw, ("bot", "account"), "") or "").strip()
     groups_raw = _get(raw, "groups")
     if not isinstance(groups_raw, list) or not groups_raw:
         raise ConfigError("groups: 不能为空")
@@ -221,6 +224,7 @@ def load_config(path: str | Path) -> Config:
     start, end = _parse_quiet_hours(_get_opt(raw, ("limit", "quiet_hours"), "23:00-08:00"))
     return Config(
         nickname=nickname,
+        account=account,
         nicknames_by_group=_load_nicknames_by_group(raw),
         prefixes=tuple(str(p) for p in _get_opt(raw, ("qa", "prefixes"), [])),
         mention_asker=bool(_get_opt(raw, ("qa", "mention_asker"), True)),

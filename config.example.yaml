@@ -1,6 +1,7 @@
 # 复制为 config.yaml 后按实际情况修改；config.yaml 不提交到 git
 bot:
   nickname: "小助手"            # 智能体在群里显示的名称（@ 时使用）
+  account: ""                 # 作为智能体的账号目录名（用 check 命令查看）；多个微信同时登录时必须填写，留空则自动识别
   nicknames_by_group: {}       # 按群 ID 覆盖昵称，例如 {"123@chatroom": "群里的名字"}
 qa:
   prefixes: ["问 ", "/ai"]     # 除 @ 以外的触发前缀

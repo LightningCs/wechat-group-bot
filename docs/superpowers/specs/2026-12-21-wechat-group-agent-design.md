@@ -101,6 +101,7 @@ class WeChatAdapter(Protocol):
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
 | `bot.nickname` | 必填 | 智能体在群里显示的名称（@ 时使用的名字） |
+| `bot.account` | 空 | 作为智能体的微信账号目录名。多个微信同时登录时必须填写，否则自动识别可能绑定到错误的账号 |
 | `qa.prefixes` | `[]` | 除 @ 以外的触发前缀列表，例如 `["问 ", "/ai"]` |
 | `qa.mention_asker` | `true` | 回复时是否以 `@提问者 ` 开头 |
 | `qa.context_messages` | `10` | 回答时携带的最近群消息条数 |

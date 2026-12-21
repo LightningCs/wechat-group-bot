@@ -23,6 +23,8 @@ uv run python -m wechat_group_bot groups list --config config.yaml   # 查询群
 uv run python -m wechat_group_bot run --config config.yaml      # 启动，Ctrl+C 停止
 ```
 
+如果本机同时登录了多个微信，`check` 会列出所有账号目录；把作为智能体的那个目录名填入 `config.yaml` 的 `bot.account`，否则程序可能绑定到错误的账号。
+
 日志同时输出到控制台和 `logs/bot.log`。
 
 ## 关键词规则示例

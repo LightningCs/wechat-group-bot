@@ -24,6 +24,17 @@ def _load_quick_send() -> Callable[[str, str], object]:
     return quick_send
 
 
+def list_detected_accounts() -> list[dict]:
+    """列出本机数据目录下的全部微信账号（目录名、wxid、最近活动时间）。
+
+    多个微信同时登录时，库会按「最近有活动的目录」自动选账号，可能选到不是智能体的那个；
+    这里把候选列出来，供 check 命令展示、供用户在配置里显式指定。
+    """
+    from wechatauto import list_accounts  # 延迟导入：单元测试不依赖真实库
+
+    return list_accounts()
+
+
 class DuplicateGroupNameError(Exception):
     """目标群与另一个群同名：库按名称打开会话，无法保证发到的是目标群。"""
 

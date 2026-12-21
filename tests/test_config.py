@@ -22,6 +22,7 @@ def _base():
 def test_load_minimal_config_fills_defaults(tmp_path):
     cfg = load_config(_write(tmp_path, _base()))
     assert cfg.nickname == "小助手"
+    assert cfg.account == ""
     assert cfg.groups == ("123@chatroom",)
     assert cfg.llm_base_url == "http://127.0.0.1:3425/v1"
     assert cfg.quiet_start_minute == 23 * 60
@@ -162,3 +163,10 @@ def test_interval_bounds_and_keep_versions(tmp_path):
     data["evolve"] = {"keep_versions": 0}
     with pytest.raises(ConfigError, match="keep_versions"):
         load_config(_write(tmp_path, data))
+
+
+def test_account_can_be_pinned_explicitly(tmp_path):
+    # 多个微信同时登录时需要显式指定智能体的账号目录名
+    data = _base()
+    data["bot"]["account"] = "wxid_abc123_14e2"
+    assert load_config(_write(tmp_path, data)).account == "wxid_abc123_14e2"

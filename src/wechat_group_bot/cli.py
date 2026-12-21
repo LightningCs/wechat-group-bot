@@ -10,7 +10,10 @@ from pathlib import Path
 from wechat_group_bot.agent.evolve import Evolver
 from wechat_group_bot.agent.llm_client import LLMClient
 from wechat_group_bot.agent.qa import AnswerService
-from wechat_group_bot.adapter.wechatauto_replica import WechatautoReplicaAdapter
+from wechat_group_bot.adapter.wechatauto_replica import (
+    WechatautoReplicaAdapter,
+    list_detected_accounts,
+)
 from wechat_group_bot.config import ConfigError, load_config
 from wechat_group_bot.core.ratelimit import RateLimiter
 from wechat_group_bot.runner import Runner
@@ -32,10 +35,15 @@ def _open_db(cfg) -> Database:
     return Database(cfg.storage_path)
 
 
+def _adapter_for(cfg) -> WechatautoReplicaAdapter:
+    # 配置了 bot.account 就只读写该账号的数据目录；留空时交给库自动识别
+    return WechatautoReplicaAdapter(account=cfg.account or None)
+
+
 def cmd_run(args) -> int:
     cfg = load_config(args.config)
     setup_logging(cfg.log_path)
-    adapter = WechatautoReplicaAdapter()
+    adapter = _adapter_for(cfg)
     ok, detail = adapter.check()
     if not ok:
         # 微信未登录或数据库不可读时直接提示，而不是在后台循环里反复报错
@@ -59,17 +67,34 @@ def cmd_run(args) -> int:
 
 def cmd_check(args) -> int:
     cfg = load_config(args.config)
-    adapter = WechatautoReplicaAdapter()
+    adapter = _adapter_for(cfg)
     llm = LLMClient(cfg.llm_base_url, cfg.llm_model, cfg.llm_timeout_seconds, cfg.llm_api_key)
     results = [("微信数据库", *adapter.check()), ("模型网关", *llm.check())]
     for name, ok, detail in results:
         print(f"[{'通过' if ok else '失败'}] {name}：{detail}")
+    _print_detected_accounts(cfg)
     return 0 if all(ok for _, ok, _ in results) else 1
+
+
+def _print_detected_accounts(cfg) -> None:
+    """展示本机的微信账号目录；多个账号且未显式指定时给出提示，避免程序绑定到错误的账号。"""
+    try:
+        accounts = list_detected_accounts()
+    except Exception as exc:
+        log.warning("[cli] list_accounts_failed error=%s: %s", type(exc).__name__, exc)
+        return
+    print(f"本机的微信账号目录（{len(accounts)} 个）：")
+    for item in accounts:
+        print(f"  {item.get('account', '')}  wxid={item.get('wxid', '')}")
+    if not cfg.account and len(accounts) > 1:
+        print("提示：本机有多个账号，建议在 config.yaml 的 bot.account 中填入作为智能体的账号目录名。")
+    elif cfg.account:
+        print(f"当前指定 bot.account={cfg.account}")
 
 
 def cmd_groups(args) -> int:
     cfg = load_config(args.config)
-    adapter = WechatautoReplicaAdapter()
+    adapter = _adapter_for(cfg)
     print(f"{'群 ID':<24} 群名")
     for group in adapter.list_groups():
         print(f"{group.group_id:<24} {group.name}")

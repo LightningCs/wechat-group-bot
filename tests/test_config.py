@@ -37,6 +37,89 @@ def test_nickname_can_be_overridden_per_group(tmp_path):
     assert cfg.nickname_for("9@chatroom") == "小助手"
 
 
+def test_group_nickname_is_stripped(tmp_path):
+    data = _base()
+    data["bot"]["nicknames_by_group"] = {"123@chatroom": "  群里的名字  "}
+    assert load_config(_write(tmp_path, data)).nickname_for("123@chatroom") == "群里的名字"
+
+
+@pytest.mark.parametrize("value", ["  ", "", None])
+def test_empty_group_nickname_is_rejected(tmp_path, value):
+    # 按群覆盖的昵称为空时，该群的 @ 触发词会退化成单独的「@」；启动时就要拦下
+    data = _base()
+    data["bot"]["nicknames_by_group"] = {"123@chatroom": value}
+    with pytest.raises(ConfigError, match="bot.nicknames_by_group: 昵称不能为空"):
+        load_config(_write(tmp_path, data))
+
+
+def test_group_nicknames_must_be_a_mapping(tmp_path):
+    data = _base()
+    data["bot"]["nicknames_by_group"] = ["123@chatroom"]
+    with pytest.raises(ConfigError, match="bot.nicknames_by_group"):
+        load_config(_write(tmp_path, data))
+
+
+def test_empty_values_fall_back_to_defaults(tmp_path):
+    # YAML 里留空（null）的项等同于没写：不能变成字符串 "None"，也不能把空值带进运行时
+    data = _base()
+    data["llm"]["api_key"] = None
+    data["llm"]["base_url"] = None
+    data["storage"] = {"path": None}
+    data["log"] = {"path": None}
+    data["evolve"] = {"time": None}
+    data["limit"] = {"min_interval_seconds": None}
+    cfg = load_config(_write(tmp_path, data))
+    assert cfg.llm_api_key == ""
+    assert cfg.llm_base_url == "http://127.0.0.1:3425/v1"
+    assert (cfg.storage_path, cfg.log_path) == ("data/bot.db", "logs/bot.log")
+    assert (cfg.evolve_time, cfg.min_interval_seconds) == ("03:00", (20, 60))
+
+
+@pytest.mark.parametrize("interval", [
+    [20],            # 只有一个数
+    [1, 2, 3],       # 多于两个数
+    "20-60",         # 不是列表
+    [20, None],      # 缺一个数
+    [-1, 60],        # 负数
+    [20, -60],
+    [True, 60],      # 布尔值不是数字
+    [1.5, 60],       # 带小数，会被悄悄截断
+    [60, 20],        # 下界大于上界
+])
+def test_invalid_min_interval_is_rejected(tmp_path, interval):
+    data = _base()
+    data["limit"] = {"min_interval_seconds": interval}
+    with pytest.raises(ConfigError, match="limit.min_interval_seconds"):
+        load_config(_write(tmp_path, data))
+
+
+@pytest.mark.parametrize("interval, expected", [
+    ([20, 60], (20, 60)),
+    (["20", "60"], (20, 60)),
+    ([20.0, 60], (20, 60)),
+    ([0, 0], (0, 0)),
+])
+def test_min_interval_accepts_int_like_values(tmp_path, interval, expected):
+    data = _base()
+    data["limit"] = {"min_interval_seconds": interval}
+    assert load_config(_write(tmp_path, data)).min_interval_seconds == expected
+
+
+@pytest.mark.parametrize("value", ["24:00", "23:60", "3pm", "0300", 1230])
+def test_invalid_evolve_time_is_rejected(tmp_path, value):
+    # 进化时间会被 split(":") 后直接用来拼时间：格式不对必须在校验阶段报错，而不是启动后才崩溃
+    data = _base()
+    data["evolve"] = {"time": value}
+    with pytest.raises(ConfigError, match="evolve.time: 格式应为 HH:MM"):
+        load_config(_write(tmp_path, data))
+
+
+def test_evolve_time_accepts_single_digit_hour(tmp_path):
+    data = _base()
+    data["evolve"] = {"time": "3:00"}
+    assert load_config(_write(tmp_path, data)).evolve_time == "3:00"
+
+
 @pytest.mark.parametrize("mutate, field", [
     (lambda d: d.pop("groups"), "groups"),
     (lambda d: d["groups"].append("bad"), "groups"),

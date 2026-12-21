@@ -13,6 +13,7 @@ from typing import Any
 import yaml
 
 GROUP_ID_RE = re.compile(r"^\d+@chatroom$")
+EVOLVE_TIME_RE = re.compile(r"^([01]?\d|2[0-3]):[0-5]\d$")
 DEFAULT_LLM_BASE_URL = "http://127.0.0.1:3425/v1"
 
 
@@ -90,12 +91,60 @@ def _get(data: Any, *keys: str) -> Any:
 
 
 def _get_opt(data: Any, keys: tuple[str, ...], default: Any) -> Any:
+    """按路径取可选项；路径上任何一层缺失或为 null 都视为没写，返回默认值。
+
+    YAML 里「api_key:」这样留空的值会读成 None，若不处理就会变成字符串 "None" 被带进运行时。
+    """
     cur = data
     for k in keys:
-        if not isinstance(cur, dict) or k not in cur:
+        if not isinstance(cur, dict) or cur.get(k) is None:
             return default
         cur = cur[k]
     return cur
+
+
+def _int_like(value: Any) -> bool:
+    """整数、整数值的浮点数、纯数字字符串都视为整数；布尔值不算（bool 是 int 的子类，否则 True 会被当成 1）。"""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, float):
+        return value.is_integer()
+    if isinstance(value, str):
+        return re.fullmatch(r"[+-]?\d+", value.strip()) is not None
+    return isinstance(value, int)
+
+
+def _parse_interval(raw: Any) -> tuple[int, int]:
+    """limit.min_interval_seconds：恰好两个非负整数 [下界, 上界]，且下界不大于上界。
+
+    这两个值直接作为随机等待的区间，带小数的值若放行会被 int() 悄悄截断。
+    """
+    field = "limit.min_interval_seconds"
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2 or not all(_int_like(v) for v in raw):
+        raise ConfigError(f"{field}: 应为 [下界, 上界] 两个非负整数，实际为 {raw!r}")
+    lo, hi = (int(v) for v in raw)
+    if lo < 0 or hi < 0:
+        raise ConfigError(f"{field}: 不能为负数，实际为 {raw!r}")
+    if lo > hi:
+        raise ConfigError(f"{field}: 下界不能大于上界")
+    return lo, hi
+
+
+def _load_nicknames_by_group(raw: Any) -> dict[str, str]:
+    """bot.nicknames_by_group：{群 ID: 昵称}。
+
+    某个群的昵称为空时，该群的触发词会退化成单独的「@」，所以在这里直接拦下。
+    """
+    mapping = _get_opt(raw, ("bot", "nicknames_by_group"), {})
+    if not isinstance(mapping, dict):
+        raise ConfigError("bot.nicknames_by_group: 应为「群 ID: 昵称」的映射")
+    nicknames = {}
+    for group_id, value in mapping.items():
+        nickname = "" if value is None else str(value).strip()
+        if not nickname:
+            raise ConfigError(f"bot.nicknames_by_group: 昵称不能为空（群 {group_id}）")
+        nicknames[str(group_id)] = nickname
+    return nicknames
 
 
 def _parse_quiet_hours(text: str) -> tuple[int, int]:
@@ -162,17 +211,17 @@ def load_config(path: str | Path) -> Config:
     for g in groups_raw:
         if not GROUP_ID_RE.match(str(g)):
             raise ConfigError(f"groups: 「{g}」不是 xxxx@chatroom 格式")
-    interval_raw = _get_opt(raw, ("limit", "min_interval_seconds"), [20, 60])
-    lo, hi = int(interval_raw[0]), int(interval_raw[1])
-    if lo > hi:
-        raise ConfigError("limit.min_interval_seconds: 下界不能大于上界")
+    lo, hi = _parse_interval(_get_opt(raw, ("limit", "min_interval_seconds"), [20, 60]))
+    evolve_time = str(_get_opt(raw, ("evolve", "time"), "03:00")).strip()
+    if not EVOLVE_TIME_RE.match(evolve_time):
+        raise ConfigError("evolve.time: 格式应为 HH:MM")
     keep = int(_get_opt(raw, ("evolve", "keep_versions"), 10))
     if keep < 1:
         raise ConfigError("evolve.keep_versions: 必须 ≥ 1")
     start, end = _parse_quiet_hours(_get_opt(raw, ("limit", "quiet_hours"), "23:00-08:00"))
     return Config(
         nickname=nickname,
-        nicknames_by_group={str(k): str(v) for k, v in (_get_opt(raw, ("bot", "nicknames_by_group"), {}) or {}).items()},
+        nicknames_by_group=_load_nicknames_by_group(raw),
         prefixes=tuple(str(p) for p in _get_opt(raw, ("qa", "prefixes"), [])),
         mention_asker=bool(_get_opt(raw, ("qa", "mention_asker"), True)),
         context_messages=int(_get_opt(raw, ("qa", "context_messages"), 10)),
@@ -185,7 +234,7 @@ def load_config(path: str | Path) -> Config:
         llm_model=str(_get(raw, "llm", "model")),
         llm_timeout_seconds=int(_get_opt(raw, ("llm", "timeout_seconds"), 60)),
         llm_api_key=str(_get_opt(raw, ("llm", "api_key"), "")),
-        evolve_time=str(_get_opt(raw, ("evolve", "time"), "03:00")),
+        evolve_time=evolve_time,
         evolve_min_new_qa=int(_get_opt(raw, ("evolve", "min_new_qa"), 20)),
         evolve_chat_samples=int(_get_opt(raw, ("evolve", "chat_samples"), 200)),
         evolve_qa_samples=int(_get_opt(raw, ("evolve", "qa_samples"), 50)),

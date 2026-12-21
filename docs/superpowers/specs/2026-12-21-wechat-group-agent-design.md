@@ -297,3 +297,16 @@ class WeChatAdapter(Protocol):
 - **生成**：由模型按当前固定人设与风格档案生成一两句欢迎语，要求不点名、不使用 @；`welcome.instruction` 可追加要求。
 - **发送**：与问答共用限流与免打扰；同一群在 `welcome.cooldown_minutes`（默认 10 分钟）内只欢迎一次；`welcome.enabled` 默认 `true`。
 - **记录**：欢迎语写入 `qa_log`，`status` 为 `welcome_sent` 或 `welcome_failed`，不计入风格进化的问答样本。
+
+### 17.5 主动活跃模式（2026-12-22 追加）
+
+被 @ 时照常立即回复；此外智能体按固定节奏主动参与群聊。
+
+- **节奏**：每个白名单群独立计时，每 `chatter.interval_minutes`（默认 5 分钟）检查一次。
+- **触发条件**：该群在这段时间内有智能体以外的成员发送的新消息；没有新消息的群不发言。
+- **活跃消息**：以这段时间的群聊内容为场景，由模型按人设与风格档案生成 `chatter.messages_per_burst`（默认 2，范围 1–3）条简短消息，按 `chatter.burst_gap_seconds`（默认 8 秒）的间隔逐条发送。要求贴合正在聊的话题，不点名、不使用 @。
+- **对话窗口**：活跃消息发出后，该群进入持续 `chatter.listen_seconds`（默认 60 秒）的对话窗口。窗口内该群的每条新文本消息（智能体自己发的除外）都会得到回复，不需要 @，最多回复 `chatter.max_replies_per_window`（默认 3）条；窗口结束后恢复为只响应 @。
+- **频率约束**：活跃消息与窗口内的回复共用每个群每小时 `chatter.max_per_hour`（默认 6 条）的上限，不占用问答的额度；免打扰时段内不执行。
+- **记录**：活跃消息与窗口内回复写入 `qa_log`，`status` 分别为 `chatter_sent` 与 `conversation_answered`，不计入风格进化的问答样本。
+- **开关**：`chatter.enabled` 默认 `true`，设为 `false` 时恢复为只响应 @ 与关键词。
+- **风险提示**：主动发言会提高账号被微信风控的可能性，默认参数偏保守；群聊越冷清，主动发言越显得突兀，建议只在较活跃的群开启。

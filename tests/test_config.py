@@ -121,6 +121,16 @@ def test_evolve_cron_defaults_to_hourly(tmp_path):
     assert load_config(_write(tmp_path, _base())).evolve_cron == "0 * * * *"
 
 
+def test_evolve_cron_rejects_dates_that_never_occur(tmp_path):
+    # 语法合法但永远不会出现的日期（2 月 31 日）在加载时就要拦下，否则运行时每轮计算触发时刻都会抛异常
+    data = _base()
+    data["evolve"] = {"cron": "0 0 31 2 *"}
+    with pytest.raises(ConfigError, match="永远不会触发"):
+        load_config(_write(tmp_path, data))
+    data["evolve"] = {"cron": "0 0 29 2 *"}  # 2 月 29 日少见但确实存在
+    assert load_config(_write(tmp_path, data)).evolve_cron == "0 0 29 2 *"
+
+
 @pytest.mark.parametrize("mutate, field", [
     (lambda d: d.pop("groups"), "groups"),
     (lambda d: d["groups"].append("bad"), "groups"),

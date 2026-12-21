@@ -6,12 +6,13 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
-from croniter import croniter
+from croniter import CroniterBadDateError, croniter
 
 GROUP_ID_RE = re.compile(r"^\d+@chatroom$")
 DEFAULT_LLM_BASE_URL = "http://127.0.0.1:3425/v1"
@@ -234,6 +235,11 @@ def load_config(path: str | Path) -> Config:
     if not croniter.is_valid(evolve_cron):
         # 表达式留到运行时才解析的话，主循环每一轮计算触发时刻都会抛异常
         raise ConfigError("evolve.cron: 不是合法的 cron 表达式")
+    try:
+        # 语法合法但永远不会出现的日期（如 2 月 31 日）同样会在运行时每轮抛异常，加载时一并拦下
+        croniter(evolve_cron, datetime.now()).get_prev()
+    except CroniterBadDateError as exc:
+        raise ConfigError(f"evolve.cron: 表达式永远不会触发（{exc}）") from exc
     keep = int(_get_opt(raw, ("evolve", "keep_versions"), 10))
     if keep < 1:
         raise ConfigError("evolve.keep_versions: 必须 ≥ 1")

@@ -64,6 +64,40 @@ def test_run_skips_when_nothing_new(db, tmp_path):
     assert db.get_setting("last_evolve_at") is not None
 
 
+def _seed_expired(db):
+    """一条超出保留期（1 天）的群聊样本和一条同样过期的关键词命中；进化基准时间记为 4 点。"""
+    db.set_setting("last_evolve_at", _ts(4))
+    db.add_chat_sample("1@chatroom", "成员1", "过期消息", msg_time=1, now=_ts(4) - 2 * 86400)
+    db.add_keyword_hit("1@chatroom", "r1", sort_seq=1, now=_ts(4) - 2 * 86400)
+
+
+def _retention_cfg(tmp_path):
+    return write_config(tmp_path, storage={"chat_sample_retention_days": 1,
+                                           "keyword_hit_retention_days": 1})
+
+
+def test_skipped_run_still_prunes_expired_samples(db, tmp_path):
+    # 进化因没有新样本被跳过时也要清理过期数据：否则没有新样本的日子里，过期样本会一直留在库里
+    _seed_expired(db)
+    llm = FakeLLM()
+    assert Evolver(db, llm, _retention_cfg(tmp_path)).run(_ts(4)) is None
+    assert llm.calls == []  # 确实是「跳过」这条路径
+    assert db.count_chat_samples_since(0) == 0
+    assert db._conn.execute("SELECT COUNT(*) FROM keyword_hit").fetchone()[0] == 0
+
+
+def test_failed_run_still_prunes_expired_samples(db, tmp_path):
+    # 模型调用失败同样要清理：模型持续失败时不能让过期样本无限堆积
+    _seed_expired(db)
+    db.add_chat_sample("1@chatroom", "成员2", "当天消息", msg_time=1, now=_ts(4))
+    llm = FakeLLM()
+    llm.error = RuntimeError("网关不可用")
+    assert Evolver(db, llm, _retention_cfg(tmp_path)).run(_ts(4)) is None
+    assert len(llm.calls) == 1  # 确实走到了模型调用
+    assert [r["text"] for r in db.recent_chat_samples(10)] == ["当天消息"]
+    assert db._conn.execute("SELECT COUNT(*) FROM keyword_hit").fetchone()[0] == 0
+
+
 def test_parse_evolve_output_accepts_code_fence():
     rationale, profile = parse_evolve_output(f"```json\n{_valid_output()}\n```")
     assert rationale == "更口语化" and profile.tone == "轻松"

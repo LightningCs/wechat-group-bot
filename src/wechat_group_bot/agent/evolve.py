@@ -54,7 +54,17 @@ class Evolver:
         self._db.set_setting("last_evolve_at", now)
 
     def run(self, now: float) -> int | None:
-        """执行一次进化，返回新版本号；跳过或失败时返回 None。"""
+        """执行一次进化，返回新版本号；跳过或失败时返回 None。
+
+        无论以哪种方式结束（跳过、模型失败、输出非法、成功），都会清理过期的群聊样本与关键词命中：
+        否则模型持续失败或长期没有新样本时，过期数据会一直留在库里。
+        """
+        try:
+            return self._evolve(now)
+        finally:
+            self._db.prune(self._cfg.chat_sample_retention_days, self._cfg.keyword_hit_retention_days, now)
+
+    def _evolve(self, now: float) -> int | None:
         last = float(self._db.get_setting("last_evolve_at", "0") or 0)
         if self._db.count_chat_samples_since(last) == 0 and self._db.count_answered_qa_since(last) == 0:
             log.info("[evolve] skipped_no_new_samples since=%s", last)
@@ -80,7 +90,6 @@ class Evolver:
         self._db.set_style_version(version)
         self._db.prune_styles(self._cfg.evolve_keep_versions)
         self._mark_attempted(now)
-        self._db.prune(self._cfg.chat_sample_retention_days, self._cfg.keyword_hit_retention_days, now)
         log.info("[evolve] style_version=%s rationale=%s", version, rationale)
         return version
 

@@ -1,6 +1,6 @@
 """主循环：轮询白名单群的新消息，按路由分发，推进游标，并按计划触发风格进化。
 
-每条消息最多处理一次：无论回答成功还是因限流、失败而放弃，游标都会前移。
+每条消息最多处理一次：游标在处理之前就推进，处理途中进程崩溃时这条消息不会被重复处理。
 """
 from __future__ import annotations
 
@@ -47,7 +47,11 @@ class Runner:
                 log.info("[runner] first_run group_id=%s start_sort_seq=%s", group_id, start)
 
     def tick(self) -> int:
-        """处理一轮新消息，返回本轮处理的消息条数。"""
+        """处理一轮新消息并检查是否该进化，返回本轮处理的消息条数。
+
+        每条消息在处理之前就推进游标：进程中途崩溃时，正在处理的那条不会被重复处理，
+        代价是它可能得不到回复——宁可漏答一条，也不重复回复。
+        """
         handled = 0
         for group_id in self._cfg.groups:
             try:
@@ -63,13 +67,15 @@ class Runner:
         cursor = self._db.get_cursor(group_id) or 0
         handled = 0
         for message in self._adapter.messages_after(group_id, cursor, self._cfg.poll_batch_size):
+            # 先推进游标再处理：崩溃后重启时这条消息不会再次进入处理流程（宁可漏答一条，也不重复回复）
+            now = self._clock()
+            self._db.set_cursor(group_id, message.sort_seq, now)
             try:
-                self._handle(message, self._clock())
+                self._handle(message, now)
             except Exception:
-                # 单条消息处理出错不能卡住整个群：记录后照常推进游标（每条消息最多处理一次）
+                # 单条消息处理出错不能卡住整个群：记录后继续处理下一条（游标已推进）
                 log.exception("[runner] handle_failed group_id=%s sort_seq=%s",
                               group_id, message.sort_seq)
-            self._db.set_cursor(group_id, message.sort_seq, self._clock())
             handled += 1
         return handled
 

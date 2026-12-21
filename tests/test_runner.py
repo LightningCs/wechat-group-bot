@@ -144,6 +144,23 @@ def test_failing_message_does_not_stall_the_loop(tmp_path, db):
     assert env.runner.tick() == 0
 
 
+def test_cursor_advances_before_handling(tmp_path, db):
+    # 开始处理一条消息时游标必须已经在它身上：处理途中进程崩溃，重启后这条消息不会被重复处理
+    # （正在处理的那条可能得不到回复，这是「宁可漏答一条，也不重复回复」的代价）
+    env = make_env(tmp_path, db)
+    env.runner.startup()
+    cursor_when_handling = []
+
+    def boom(message, *args, **kwargs):
+        cursor_when_handling.append(db.get_cursor(message.group_id))
+        raise RuntimeError("boom")
+
+    env.qa.answer = boom
+    env.adapter.add(msg("@小助手 一", seq=1), msg("@小助手 二", seq=2))
+    assert env.runner.tick() == 2
+    assert cursor_when_handling == [1, 2]
+
+
 def test_failing_group_does_not_block_other_groups(tmp_path, db, caplog):
     # 某个群轮询出错（如数据库故障）时，其余群照常处理，进化检查也照常执行
     class FlakyAdapter(FakeAdapter):

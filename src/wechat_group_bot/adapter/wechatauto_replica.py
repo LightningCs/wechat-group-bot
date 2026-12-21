@@ -128,7 +128,11 @@ class WechatautoReplicaAdapter:
 
             db = WeChatDB(account=self._account) if self._account else WeChatDB()
             # 全部成功后才写入缓存，中途失败不会留下半初始化的连接
-            self_id = str(db.get_self_info().get("username") or "")
+            self_id = str((db.get_self_info() or {}).get("username") or "")
+            if not self_id:
+                # 识别不到账号时 _self_id 会是空串，之后无法把自己的消息与群友的区分开，
+                # 机器人会把刚发出去的回复当成新的提问；所以在这里直接失败
+                raise RuntimeError("无法识别当前登录的微信账号")
             self._db, self._self_id = db, self_id
             log.info("[adapter] connected account=%s", self._self_id)
         return self._db

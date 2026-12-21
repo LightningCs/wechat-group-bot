@@ -205,3 +205,19 @@ def test_duplicate_group_name_blocks_sending(caplog):
     assert not result.ok and "群名重复" in result.error
     assert sent_to == []
     assert "[adapter] duplicate_group_name group_id=1@chatroom name=测试群" in caplog.text
+
+
+@pytest.mark.parametrize("self_info", [{}, None, {"username": ""}])
+def test_empty_self_id_fails_fast(monkeypatch, self_info):
+    # 识别不到当前登录账号时 _self_id 会是空串，之后无法把自己的消息与群友的区分开：
+    # 机器人会把刚发出去的回复当成群友的新消息。宁可连接失败，也不能带着空账号继续运行
+    class LoggedOutRawDb(FakeRawDb):
+        def get_self_info(self):
+            return self_info
+
+    monkeypatch.setattr("wechatauto.WeChatDB", LoggedOutRawDb)
+    adapter = WechatautoReplicaAdapter()
+    with pytest.raises(RuntimeError, match="无法识别当前登录的微信账号"):
+        adapter.list_groups()
+    assert adapter._db is None
+    assert adapter.check() == (False, "RuntimeError: 无法识别当前登录的微信账号")

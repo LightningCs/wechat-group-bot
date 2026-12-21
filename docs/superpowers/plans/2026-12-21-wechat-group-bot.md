@@ -1113,7 +1113,7 @@ def test_in_cooldown_counts_replied_hits_per_group(db):
 - [ ] **Step 3: 运行测试确认失败**
 
 Run: `uv run pytest tests/test_core.py -v`
-Expected: FAIL，`ModuleNotFoundError: No module named 'wechat_group_bot.core.trigger'`。
+Expected: FAIL，`ModuleNotFoundError: No module named 'wechat_group_bot.core.dispatcher'`（测试文件第一个还不存在的导入）。
 
 - [ ] **Step 4: 实现 `core/trigger.py`**
 
@@ -1546,8 +1546,8 @@ from wechat_group_bot.config import KeywordRule
 from wechat_group_bot.core.ratelimit import RateLimiter
 
 
-def _local_ts(hour, minute=0):
-    return datetime(2026, 12, 21, hour, minute).timestamp()
+def _local_ts(hour, minute=0, second=0):
+    return datetime(2026, 12, 21, hour, minute, second).timestamp()
 
 
 @pytest.fixture
@@ -1605,6 +1605,22 @@ def test_long_reply_is_split_into_segments(env):
     assert env.adapter.sent[0][1].startswith("@甲 ")
 
 
+def test_quiet_hours_rechecked_right_before_send(tmp_path, db):
+    # 模型调用和随机等待都可能耗时：发送前要再检查一次免打扰时段
+    cfg = write_config(tmp_path, limit={"min_interval_seconds": [60, 60]})
+    clock = [_local_ts(22, 59, 30)]
+    adapter, llm = FakeAdapter(), FakeLLM("这是回答")
+
+    def advance(seconds):  # 模拟发送前的随机等待把时间推进了 60 秒
+        clock[0] += seconds
+
+    service = AnswerService(db, adapter, llm, cfg, RateLimiter(cfg, clock=lambda: clock[0]),
+                            clock=lambda: clock[0], sleep=advance)
+    question = msg("@小助手 你好", msg_time=int(clock[0]) - 10)
+    assert service.answer(question, "你好", [], now=clock[0]) == SKIPPED_QUIET
+    assert adapter.sent == []
+
+
 def test_keyword_llm_reply_uses_persona(env):
     rule = KeywordRule(id="r1", match_type="contains", pattern="故障", groups=("all",),
                        reply_type="llm", reply_instruction="安抚大家并说明正在处理")
@@ -1618,7 +1634,7 @@ def test_keyword_llm_reply_uses_persona(env):
 - [ ] **Step 3: 运行测试确认失败**
 
 Run: `uv run pytest tests/test_qa.py -v`
-Expected: FAIL，`ModuleNotFoundError: No module named 'wechat_group_bot.agent.llm_client'`。
+Expected: FAIL，`ModuleNotFoundError: No module named 'wechat_group_bot.agent.qa'`（测试文件第一个还不存在的导入）。
 
 - [ ] **Step 4: 实现 `agent/llm_client.py`**
 
@@ -1794,7 +1810,7 @@ class AnswerService:
 - [ ] **Step 6: 运行测试确认通过**
 
 Run: `uv run pytest tests/test_qa.py -v`
-Expected: 6 个测试全部 PASS。
+Expected: 7 个测试全部 PASS。
 
 - [ ] **Step 7: Commit**
 
@@ -2055,6 +2071,13 @@ class RecordingEvolver(Evolver):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.run_calls: list[float] = []
+
+    def should_run(self, now):
+        # 主循环测试只验证手动触发的进化；每日补跑会消耗 FakeLLM 的预设回复，干扰问答断言
+        forced = float(self._db.get_setting("evolve_force_at", "0") or 0)
+        if forced > float(self._db.get_setting("last_evolve_at", "0") or 0):
+            return True, "manual"
+        return False, ""
 
     def run(self, now):
         self.run_calls.append(now)
@@ -2377,6 +2400,13 @@ def test_send_failure_is_reported(adapter):
     adapter._quick_send = lambda text, who: SimpleNamespace(is_success=False, message="发送校验失败")
     result = adapter.send_text("1@chatroom", "hi")
     assert not result.ok and "发送校验失败" in result.error
+
+
+def test_send_targets_group_name(adapter):
+    sent_to = []
+    adapter._quick_send = lambda text, who: sent_to.append(who) or SimpleNamespace(is_success=True)
+    assert adapter.send_text("1@chatroom", "hi").ok
+    assert sent_to == ["测试群"]
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -2435,8 +2465,10 @@ class WechatautoReplicaAdapter:
 
     def send_text(self, group_id: str, text: str) -> SendResult:
         quick_send = self._quick_send or _load_quick_send()
+        # 库按会话名称打开聊天窗口，群 ID 未必能直接被识别：先解析成群名，解析不到时再用群 ID
+        target = self._group_name(group_id)
         try:
-            response = quick_send(text, group_id)
+            response = quick_send(text, target)
         except Exception as exc:
             log.error("[adapter] send_failed group_id=%s error=%s: %s", group_id, type(exc).__name__, exc)
             return SendResult(False, f"{type(exc).__name__}: {exc}")
@@ -2446,7 +2478,20 @@ class WechatautoReplicaAdapter:
             ok = bool(getattr(response, "is_success", getattr(response, "success", True)))
         if not ok:
             log.error("[adapter] send_failed group_id=%s response=%s", group_id, response)
-        return SendResult(ok, "" if ok else str(getattr(response, "message", response)))
+        # 库的返回值是 dict 子类：失败原因在 message 键里，没有时退回整个返回值
+        detail = getattr(response, "message", None)
+        if detail is None and isinstance(response, dict):
+            detail = response.get("message")
+        return SendResult(ok, "" if ok else str(detail or response))
+
+    def _group_name(self, group_id: str) -> str:
+        try:
+            for group in self.list_groups():
+                if group.group_id == group_id:
+                    return group.name
+        except Exception as exc:
+            log.warning("[adapter] group_name_lookup_failed group_id=%s error=%s", group_id, exc)
+        return group_id
 
     def check(self) -> tuple[bool, str]:
         """环境检查：能否连接微信数据库并识别当前账号。"""
@@ -2501,7 +2546,7 @@ class WechatautoReplicaAdapter:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `uv run pytest tests/test_adapter.py -v`
-Expected: 4 个测试全部 PASS。
+Expected: 5 个测试全部 PASS。
 
 - [ ] **Step 5: 编写手工验证脚本 `scripts/verify_adapter.py`**
 
@@ -2853,7 +2898,7 @@ uv run python -m wechat_group_bot style evolve --now
 - [ ] **Step 2: 运行全部单元测试**
 
 Run: `uv run pytest -v`
-Expected: 全部 PASS（`test_config.py` 8 个、`test_db.py` 5 个、`test_ratelimit.py` 4 个、`test_core.py` 6 个、`test_persona.py` 3 个、`test_qa.py` 6 个、`test_evolve.py` 4 个、`test_runner.py` 6 个、`test_adapter.py` 4 个、`test_cli.py` 2 个，共 48 个）。
+Expected: 全部 PASS（`test_config.py` 8 个、`test_db.py` 5 个、`test_ratelimit.py` 4 个、`test_core.py` 6 个、`test_persona.py` 3 个、`test_qa.py` 7 个、`test_evolve.py` 4 个、`test_runner.py` 6 个、`test_adapter.py` 5 个、`test_cli.py` 2 个，共 50 个）。
 
 - [ ] **Step 3: 端到端手工验证（需要一个只含闲置账号与主账号的测试群）**
 

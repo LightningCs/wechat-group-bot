@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import random
-import time
 from collections import defaultdict, deque
 from datetime import datetime
 from typing import Callable
@@ -15,10 +14,10 @@ from wechat_group_bot.config import Config
 
 
 class RateLimiter:
-    def __init__(self, cfg: Config, clock: Callable[[], float] = time.time,
-                 randrange: Callable[[int, int], int] = random.randint):
+    """所有时间都由调用方显式传入（便于用假时钟测试），本类不自行读取系统时间。"""
+
+    def __init__(self, cfg: Config, randrange: Callable[[int, int], int] = random.randint):
         self._cfg = cfg
-        self._clock = clock
         self._randrange = randrange
         self._sent: dict[str, deque[float]] = defaultdict(deque)
 

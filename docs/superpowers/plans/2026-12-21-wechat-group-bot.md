@@ -958,7 +958,6 @@ def strip_code_fence(text: str) -> str:
 from __future__ import annotations
 
 import random
-import time
 from collections import defaultdict, deque
 from datetime import datetime
 from typing import Callable
@@ -967,10 +966,10 @@ from wechat_group_bot.config import Config
 
 
 class RateLimiter:
-    def __init__(self, cfg: Config, clock: Callable[[], float] = time.time,
-                 randrange: Callable[[int, int], int] = random.randint):
+    """所有时间都由调用方显式传入（便于用假时钟测试），本类不自行读取系统时间。"""
+
+    def __init__(self, cfg: Config, randrange: Callable[[int, int], int] = random.randint):
         self._cfg = cfg
-        self._clock = clock
         self._randrange = randrange
         self._sent: dict[str, deque[float]] = defaultdict(deque)
 
@@ -1559,7 +1558,7 @@ def env(tmp_path, db):
     clock = [TEST_NOW]
     adapter = FakeAdapter()
     llm = FakeLLM("这是回答")
-    limiter = RateLimiter(cfg, clock=lambda: clock[0], randrange=lambda lo, hi: 0)
+    limiter = RateLimiter(cfg, randrange=lambda lo, hi: 0)
     service = AnswerService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None)
     return SimpleNamespace(cfg=cfg, clock=clock, adapter=adapter, llm=llm, service=service, db=db)
 
@@ -1617,7 +1616,7 @@ def test_quiet_hours_rechecked_right_before_send(tmp_path, db):
     def advance(seconds):  # 模拟发送前的随机等待把时间推进了 60 秒
         clock[0] += seconds
 
-    service = AnswerService(db, adapter, llm, cfg, RateLimiter(cfg, clock=lambda: clock[0]),
+    service = AnswerService(db, adapter, llm, cfg, RateLimiter(cfg),
                             clock=lambda: clock[0], sleep=advance)
     question = msg("@小助手 你好", msg_time=int(clock[0]) - 10)
     assert service.answer(question, "你好", [], now=clock[0]) == SKIPPED_QUIET
@@ -2092,7 +2091,7 @@ def make_env(tmp_path, db, keywords=KEYWORD_RULES, **overrides):
     clock = [TEST_NOW]
     adapter = FakeAdapter()
     llm = FakeLLM("回答")
-    limiter = RateLimiter(cfg, clock=lambda: clock[0], randrange=lambda lo, hi: 0)
+    limiter = RateLimiter(cfg, randrange=lambda lo, hi: 0)
     qa = AnswerService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None)
     evolver = RecordingEvolver(db, llm, cfg, clock=lambda: clock[0])
     runner = Runner(cfg, db, adapter, qa, evolver, clock=lambda: clock[0], sleep=lambda s: None)

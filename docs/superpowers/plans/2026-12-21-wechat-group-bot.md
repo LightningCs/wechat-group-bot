@@ -1954,9 +1954,7 @@ from __future__ import annotations
 
 import json
 import logging
-import time
 from datetime import datetime
-from typing import Callable
 
 from wechat_group_bot.agent.llm_client import LLMClient
 from wechat_group_bot.agent.persona import StyleProfile
@@ -1977,11 +1975,12 @@ EVOLVE_SYSTEM_PROMPT = (
 
 
 class Evolver:
-    def __init__(self, db: Database, llm: LLMClient, cfg: Config, clock: Callable[[], float] = time.time):
+    """所有时间都由调用方显式传入（便于用假时钟测试），本类不自行读取系统时间。"""
+
+    def __init__(self, db: Database, llm: LLMClient, cfg: Config):
         self._db = db
         self._llm = llm
         self._cfg = cfg
-        self._clock = clock
 
     def should_run(self, now: float) -> tuple[bool, str]:
         """三种触发：手动、累计新增问答达到阈值、到达每日时间（错过的在下次启动补跑）。"""
@@ -2123,7 +2122,7 @@ def make_env(tmp_path, db, keywords=KEYWORD_RULES, **overrides):
     llm = FakeLLM("回答")
     limiter = RateLimiter(cfg, randrange=lambda lo, hi: 0)
     qa = AnswerService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None)
-    evolver = RecordingEvolver(db, llm, cfg, clock=lambda: clock[0])
+    evolver = RecordingEvolver(db, llm, cfg)
     runner = Runner(cfg, db, adapter, qa, evolver, clock=lambda: clock[0], sleep=lambda s: None)
     return SimpleNamespace(cfg=cfg, clock=clock, adapter=adapter, llm=llm, qa=qa,
                            evolver=evolver, runner=runner, db=db)

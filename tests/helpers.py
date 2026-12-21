@@ -29,3 +29,18 @@ def write_config(tmp_path, **overrides):
 def msg(text, seq=1, sender="wxid_a", name="甲", group="1@chatroom",
         is_self=False, is_system=False, msg_time=TEST_NOW - 10):
     return NewMessage(group, seq, sender, name, is_self, is_system, text, msg_time)
+
+
+class FakeLLM:
+    """按顺序返回预设回复；error 不为空时抛出该异常。"""
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+        self.calls: list[tuple[str, list[dict]]] = []
+        self.error: Exception | None = None
+
+    def chat(self, system_prompt, messages):
+        self.calls.append((system_prompt, messages))
+        if self.error is not None:
+            raise self.error
+        return self.replies.pop(0)

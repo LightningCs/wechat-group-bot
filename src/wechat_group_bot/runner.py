@@ -45,16 +45,20 @@ class Runner:
 
     def tick(self) -> int:
         """处理一轮新消息，返回本轮处理的消息条数。"""
-        now = self._clock()
         handled = 0
         for group_id in self._cfg.groups:
             cursor = self._db.get_cursor(group_id) or 0
             messages = self._adapter.messages_after(group_id, cursor, self._cfg.poll_batch_size)
             for message in messages:
-                self._handle(message, now)
+                try:
+                    self._handle(message, self._clock())
+                except Exception:
+                    # 单条消息处理出错不能卡住整个群：记录后照常推进游标（每条消息最多处理一次）
+                    log.exception("[runner] handle_failed group_id=%s sort_seq=%s",
+                                  group_id, message.sort_seq)
                 self._db.set_cursor(group_id, message.sort_seq, self._clock())
                 handled += 1
-        self._maybe_evolve(now)
+        self._maybe_evolve(self._clock())
         return handled
 
     def run_forever(self) -> None:

@@ -115,3 +115,19 @@ def test_evolution_runs_after_tick_when_requested(tmp_path, db):
     env.evolver.request_run(env.clock[0])
     env.runner.tick()
     assert env.evolver.run_calls == [env.clock[0]]
+
+
+def test_failing_message_does_not_stall_the_loop(tmp_path, db):
+    # 某条消息处理时抛异常：游标照常前进，下一轮不会再次处理它，也不影响后面的消息
+    env = make_env(tmp_path, db)
+    env.runner.startup()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    env.qa.answer = boom
+    env.adapter.add(msg("@小助手 一", seq=1), msg("普通消息", seq=2))
+    assert env.runner.tick() == 2
+    assert db.get_cursor("1@chatroom") == 2
+    assert db.count_chat_samples_since(0) == 1
+    assert env.runner.tick() == 0

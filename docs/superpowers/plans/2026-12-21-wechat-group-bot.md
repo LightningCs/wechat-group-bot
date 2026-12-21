@@ -2200,6 +2200,22 @@ def test_evolution_runs_after_tick_when_requested(tmp_path, db):
     env.evolver.request_run(env.clock[0])
     env.runner.tick()
     assert env.evolver.run_calls == [env.clock[0]]
+
+
+def test_failing_message_does_not_stall_the_loop(tmp_path, db):
+    # 某条消息处理时抛异常：游标照常前进，下一轮不会再次处理它，也不影响后面的消息
+    env = make_env(tmp_path, db)
+    env.runner.startup()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    env.qa.answer = boom
+    env.adapter.add(msg("@小助手 一", seq=1), msg("普通消息", seq=2))
+    assert env.runner.tick() == 2
+    assert db.get_cursor("1@chatroom") == 2
+    assert db.count_chat_samples_since(0) == 1
+    assert env.runner.tick() == 0
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -2258,16 +2274,20 @@ class Runner:
 
     def tick(self) -> int:
         """处理一轮新消息，返回本轮处理的消息条数。"""
-        now = self._clock()
         handled = 0
         for group_id in self._cfg.groups:
             cursor = self._db.get_cursor(group_id) or 0
             messages = self._adapter.messages_after(group_id, cursor, self._cfg.poll_batch_size)
             for message in messages:
-                self._handle(message, now)
+                try:
+                    self._handle(message, self._clock())
+                except Exception:
+                    # 单条消息处理出错不能卡住整个群：记录后照常推进游标（每条消息最多处理一次）
+                    log.exception("[runner] handle_failed group_id=%s sort_seq=%s",
+                                  group_id, message.sort_seq)
                 self._db.set_cursor(group_id, message.sort_seq, self._clock())
                 handled += 1
-        self._maybe_evolve(now)
+        self._maybe_evolve(self._clock())
         return handled
 
     def run_forever(self) -> None:
@@ -2333,7 +2353,7 @@ class Runner:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `uv run pytest tests/test_runner.py -v`
-Expected: 6 个测试全部 PASS。
+Expected: 7 个测试全部 PASS。
 
 - [ ] **Step 5: Commit**
 
@@ -2929,7 +2949,7 @@ uv run python -m wechat_group_bot style evolve --now
 - [ ] **Step 2: 运行全部单元测试**
 
 Run: `uv run pytest -v`
-Expected: 全部 PASS（`test_config.py` 9 个、`test_db.py` 5 个、`test_ratelimit.py` 4 个、`test_core.py` 6 个、`test_persona.py` 3 个、`test_fake_adapter.py` 1 个、`test_qa.py` 7 个、`test_evolve.py` 4 个、`test_runner.py` 6 个、`test_adapter.py` 5 个、`test_cli.py` 2 个，共 52 个）。
+Expected: 全部 PASS（`test_config.py` 9 个、`test_db.py` 5 个、`test_ratelimit.py` 4 个、`test_core.py` 6 个、`test_persona.py` 3 个、`test_fake_adapter.py` 1 个、`test_qa.py` 7 个、`test_evolve.py` 4 个、`test_runner.py` 7 个、`test_adapter.py` 5 个、`test_cli.py` 2 个，共 53 个）。
 
 - [ ] **Step 3: 端到端手工验证（需要一个只含闲置账号与主账号的测试群）**
 

@@ -1,5 +1,4 @@
 """测试共用的配置与消息构造函数。"""
-import base64
 import io
 from datetime import datetime
 from types import SimpleNamespace
@@ -49,11 +48,6 @@ class FakeLLM:
         if self.error is not None:
             raise self.error
         return self.replies.pop(0)
-
-
-def image_part(data: bytes, mime: str = "image/png") -> dict:
-    """按 OpenAI 兼容接口的格式表示一张图片（data URL），用于断言模型客户端收到的消息结构。"""
-    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode()}"}}
 
 
 def png_bytes(width: int = 4, height: int = 3, color=(255, 0, 0)) -> bytes:

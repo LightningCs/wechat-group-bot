@@ -42,6 +42,8 @@ STICKER_ONLY_ANSWER = "[表情包]"
 # 附件处理（下载、解析）的最长等待时间。主循环是单线程的：附件处理得再久，也不能让轮询一直停在这里
 ATTACHMENT_TIMEOUT_SECONDS = 60
 ATTACHMENT_LABEL = "附件内容（节选）："
+# 随问题附带的表情包截图前面的说明。截图只是聊天窗口里的一块画面，不说明的话模型不知道这张图是什么
+STICKER_SCREENSHOT_LABEL = "提问之前群里那条表情包的截图："
 # 模型网关能识别的图片格式。库解密不出这些格式时会把原始数据存成 .wxgf 等文件，模型看不了，这样的图片不发送。
 # 认可的图片在发送前统一压缩并转成 JPEG（见 utils/images.py），所以 data URL 的 MIME 类型固定是 image/jpeg
 _IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".gif"})
@@ -162,7 +164,7 @@ class AnswerService:
                 return None
             log.warning("[qa] vision_failed_fallback group_id=%s sort_seq=%s error=%s",
                         msg.group_id, msg.sort_seq, exc)
-            # 多段内容的第一段是文字（问题与文件内容），其余各段是图片：重试时只保留文字那一段
+            # 多段内容的第一段是文字（问题与文件内容），其余各段是图片的说明与图片：重试时只保留文字那一段
             retry = messages[:-1] + [{"role": "user", "content": content[0]["text"]}]
         try:
             return self._llm.chat(system_prompt, retry)
@@ -172,19 +174,23 @@ class AnswerService:
 
     # ---- 提问附带的附件 ----
     def _question_content(self, msg: NewMessage, question: str, context: list[NewMessage]) -> str | list[dict]:
-        """组装本次提问的内容：纯文本；带图片时是「文字 + 图片」的多段内容，与问题放进同一条 user 消息。"""
-        image_url, file_text = self._prepare_attachments(msg, context)
+        """组装本次提问的内容：纯文本；带图片时是「文字 [+ 图片说明] + 图片」的多段内容，与问题放进同一条 user 消息。"""
+        image_url, image_label, file_text = self._prepare_attachments(msg, context)
         text = f"{QUESTION_MARK}{question}"
         if file_text:
             text = f"{text}\n{ATTACHMENT_LABEL}\n{file_text}"
         if image_url is None:
             return text
-        return [{"type": "text", "text": text},
-                {"type": "image_url", "image_url": {"url": image_url}}]
+        parts = [{"type": "text", "text": text}]
+        if image_label:
+            parts.append({"type": "text", "text": image_label})
+        parts.append({"type": "image_url", "image_url": {"url": image_url}})
+        return parts
 
-    def _prepare_attachments(self, msg: NewMessage, context: list[NewMessage]) -> tuple[str | None, str]:
-        """下载并解析提问附带的图片与文件，返回 (图片的 data URL, 文件文本)；没有可用附件时为 (None, 空串)。
+    def _prepare_attachments(self, msg: NewMessage, context: list[NewMessage]) -> tuple[str | None, str, str]:
+        """下载并解析提问附带的图片与文件，返回 (图片的 data URL, 图片的说明, 文件文本)。
 
+        图片的说明只在图片是表情包截图时非空（见 STICKER_SCREENSHOT_LABEL）；没有可用附件时为 (None, 空串, 空串)。
         附件处理在后台线程里进行，最多等待 ATTACHMENT_TIMEOUT_SECONDS 秒。超时就不再等：
         这段时间里已经准备好的附件照常带上，其余的放弃，照常只回答文字问题。
         同一时间只处理一条提问的附件：上一条提问的附件线程还没结束时（下载卡住，或已经超时放弃），
@@ -219,10 +225,10 @@ class AnswerService:
                 handle("file", file_msg, self._file_text)
 
         if image_msg is None and file_msg is None and sticker_msg is None:
-            return None, ""
+            return None, "", ""
         if self._attachment_worker is not None and self._attachment_worker.is_alive():
             log.info("[qa] attachment_busy group_id=%s sort_seq=%s", msg.group_id, msg.sort_seq)
-            return None, ""
+            return None, "", ""
         # 守护线程：下载卡住时线程无法强行终止，只能让它在后台自然结束（结果不再采用），也不能拖住进程退出
         worker = threading.Thread(target=work, name="attachment", daemon=True)
         self._attachment_worker = worker
@@ -232,7 +238,8 @@ class AnswerService:
             log.warning("[qa] attachment_timeout group_id=%s sort_seq=%s seconds=%s",
                         msg.group_id, msg.sort_seq, ATTACHMENT_TIMEOUT_SECONDS)
         # 表情包截图与图片消息二选一（有图片时不截图），都是随问题附带的图片
-        return outcome.get("image") or outcome.get("sticker"), outcome.get("file", "")
+        return (outcome.get("image") or outcome.get("sticker"),
+                STICKER_SCREENSHOT_LABEL if outcome.get("sticker") else "", outcome.get("file", ""))
 
     def _download(self, kind: str, media: NewMessage, download: Callable[[NewMessage], str | None]) -> str | None:
         """下载一个附件并返回本地路径；接入层没有给出路径（如微信还没把它下载到本机）时记录并返回 None。"""

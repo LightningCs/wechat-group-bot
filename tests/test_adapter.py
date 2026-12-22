@@ -544,13 +544,15 @@ class FakeStickerUia:
 
 
 class FakeStickerGui(FakeImageGui):
-    """能截图的替身 WeChatGUI：uia 指定 UIA 引擎（None 表示 UIA 不可用），grabbed 记录截图区域。"""
+    """能截图的替身 WeChatGUI：uia 指定 UIA 引擎（None 表示 UIA 不可用），grabbed 记录截图区域，
+    screen 是「屏幕画面」，截图时原样返回（接入层按消息行的矩形裁出表情）。"""
 
-    def __init__(self, hwnd, uia, grabbed, grab_error=None):
+    def __init__(self, hwnd, uia, grabbed, grab_error=None, screen=None):
         super().__init__(hwnd)
         self.uia = uia
         self.grabbed = grabbed
         self.grab_error = grab_error
+        self.screen = screen if screen is not None else _sticker_row()
 
     def _get_uia(self):
         return self.uia
@@ -559,23 +561,46 @@ class FakeStickerGui(FakeImageGui):
         if self.grab_error is not None:
             raise self.grab_error
         self.grabbed.append(box)
-        return Image.new("RGB", (box[2] - box[0], box[3] - box[1]), (255, 0, 0))
+        return self.screen
 
 
 RECT = SimpleNamespace(left=10, top=20, right=110, bottom=120)
+# UIA 引擎找到的一条「动画表情」消息行：(控件类名, 控件名称, 行的屏幕矩形)
+STICKER_ROW = ("mmui::ChatBubbleItemView", "动画表情", RECT)
+
+# 合成的消息行截图里各部分的颜色：头像（蓝）、昵称文字（灰）、表情本身（红）、聊天气泡周围的空白
+AVATAR_COLOR = (30, 120, 220)
+NICKNAME_COLOR = (150, 150, 150)
+STICKER_COLOR = (240, 40, 40)
+BLANK_COLOR = (250, 250, 250)
 
 
-def _capture_adapter(monkeypatch, tmp_path, uia, grabbed, recognize=True, grab_error=None):
+def _sticker_row(with_nickname: bool = True, sticker_color=STICKER_COLOR) -> Image.Image:
+    """模拟一行「动画表情」消息的整行截图：左侧头像，头像右边一行灰色的昵称文字，表情本身在昵称下方。
+
+    昵称文字用几段灰色短横代替。with_nickname 为 False 时表情紧贴行的顶部（例如单聊里不显示昵称）。
+    """
+    row = Image.new("RGB", (600, 160), BLANK_COLOR)
+    row.paste(Image.new("RGB", (40, 40), AVATAR_COLOR), (10, 10))
+    if with_nickname:
+        for x in range(62, 150, 6):
+            row.paste(Image.new("RGB", (4, 12), NICKNAME_COLOR), (x, 14))
+    top = 46 if with_nickname else 10
+    row.paste(Image.new("RGB", (110, 110), sticker_color), (60, top))
+    return row
+
+
+def _capture_adapter(monkeypatch, tmp_path, uia, grabbed, recognize=True, grab_error=None, screen=None):
     """打开识别开关、绑定账号窗口的接入层；截图保存在临时目录下的 media 里。
 
-    截图前接入层会先等会话渲染稳定（0.6 秒），单元测试里把这段等待去掉。
+    截图前接入层会先等会话渲染稳定（0.6 秒），单元测试里把这段等待去掉。screen 指定替身截到的画面。
     """
     monkeypatch.setattr(adapter_module, "_STICKER_SETTLE_SECONDS", 0)
     adapter = WechatautoReplicaAdapter(account="wxid_me_14e2", media_dir=str(tmp_path / "media"),
                                       recognize_received=recognize)
     adapter._db, adapter._self_id = FakeRawDb(), "wxid_me"
     adapter._account_main_hwnd = lambda: 4321
-    adapter._gui_factory = lambda hwnd: FakeStickerGui(hwnd, uia, grabbed, grab_error)
+    adapter._gui_factory = lambda hwnd: FakeStickerGui(hwnd, uia, grabbed, grab_error, screen)
     return adapter
 
 
@@ -589,8 +614,9 @@ def test_capture_sticker_is_off_by_default(monkeypatch, tmp_path):
     assert grabbed == [] and uia.opened == []
 
 
-def test_capture_sticker_saves_the_latest_sticker_row(monkeypatch, tmp_path, caplog):
-    # 打开该群会话 → 找到最新一条「动画表情」消息行 → 按它的屏幕矩形截图保存到 media_dir，返回文件路径
+def test_capture_sticker_crops_the_row_to_the_sticker_itself(monkeypatch, tmp_path, caplog):
+    # 打开该群会话 → 找到最新一条「动画表情」消息行 → 按它的屏幕矩形截图 → 从整行截图里裁出表情本身
+    # （去掉发送者的头像与昵称，它们与问题无关，也不该交给模型）→ 保存到 media_dir，返回文件路径
     uia = FakeStickerUia(("mmui::ChatBubbleItemView", "动画表情", RECT))
     grabbed: list = []
     adapter = _capture_adapter(monkeypatch, tmp_path, uia, grabbed)
@@ -608,8 +634,55 @@ def test_capture_sticker_saves_the_latest_sticker_row(monkeypatch, tmp_path, cap
     assert grabbed == [(RECT.left, RECT.top, RECT.right, RECT.bottom)]
     # 截完把消息列表滚回底部：不然列表停在历史消息上，之后发出去的消息用户看不到
     assert uia.scrolled_to_bottom == 1
-    assert Image.open(path).size == (100, 100)
+    saved = Image.open(path)
+    # 裁出来的只有表情本身（四周留几像素空白）：头像的蓝色和昵称的灰色都不在里面
+    assert saved.size[0] > 110 and saved.size[1] > 110
+    assert {color for _, color in saved.getcolors(1 << 16)} == {STICKER_COLOR, BLANK_COLOR}
     assert "[adapter] sticker_captured group_id=1@chatroom path=" in caplog.text
+
+
+def test_capture_sticker_keeps_a_sticker_that_has_no_nickname_above_it(monkeypatch, tmp_path):
+    # 行的顶部就是表情本身（上面没有昵称）时不能把它当成文字行裁掉
+    grabbed: list = []
+    adapter = _capture_adapter(monkeypatch, tmp_path, FakeStickerUia(STICKER_ROW), grabbed,
+                               screen=_sticker_row(with_nickname=False))
+    saved = Image.open(adapter.capture_sticker("1@chatroom"))
+    # 表情占 110×110，加上四周留白（各 4 像素，受行高限制）
+    assert saved.size == (118, 118)
+    assert saved.getpixel((55, 55)) == STICKER_COLOR
+
+
+def test_capture_sticker_ignores_a_sticker_whose_top_line_is_dark_text(monkeypatch, tmp_path):
+    # 文字类表情的第一行是深色文字：它不是灰色的昵称，裁剪时必须保留
+    row = Image.new("RGB", (600, 160), BLANK_COLOR)
+    row.paste(Image.new("RGB", (40, 40), AVATAR_COLOR), (10, 10))
+    row.paste(Image.new("RGB", (4, 12), (20, 20, 20)), (62, 14))   # 表情的第一行文字（深色）
+    row.paste(Image.new("RGB", (110, 80), STICKER_COLOR), (60, 46))
+    grabbed: list = []
+    adapter = _capture_adapter(monkeypatch, tmp_path, FakeStickerUia(STICKER_ROW), grabbed, screen=row)
+    saved = Image.open(adapter.capture_sticker("1@chatroom"))
+    # 从第一行文字到表情底部：第 14 到 125 行，加上下各 4 像素的留白；左右是表情的列加留白
+    assert saved.size == (118, 120)
+    assert (20, 20, 20) in {color for _, color in saved.getcolors(1 << 16)}
+
+
+@pytest.mark.parametrize("screen, reason", [
+    # 锁屏时截到的可能是整块黑屏；深色模式下整行都是深色背景。两种情况都定位不到表情
+    (Image.new("RGB", (600, 160), (0, 0, 0)), "截图全黑或背景不是浅色"),
+    (Image.new("RGB", (600, 160), (30, 30, 30)), "截图全黑或背景不是浅色"),
+    # 行里只剩头像和昵称（表情不在这一行里）：裁出来的内容太小，不是表情
+    (_sticker_row().crop((0, 0, 600, 30)), "过小"),
+    # 裁出来的是一整块黑色：不是正常的表情画面（如锁屏）
+    (_sticker_row(sticker_color=(0, 0, 0)), "截图全黑或背景不是浅色"),
+])
+def test_capture_sticker_rejects_a_capture_that_is_not_a_usable_sticker(monkeypatch, tmp_path, caplog, screen, reason):
+    # 截到了画面但内容不可用（全黑、太小）时不保存、返回 None 并记录原因：宁可只回答文字，也不把无意义的截图交给模型
+    grabbed: list = []
+    adapter = _capture_adapter(monkeypatch, tmp_path, FakeStickerUia(STICKER_ROW), grabbed, screen=screen)
+    with caplog.at_level(logging.WARNING, logger="wechat_group_bot.adapter"):
+        assert adapter.capture_sticker("1@chatroom") is None
+    assert "[adapter] sticker_capture_failed group_id=1@chatroom" in caplog.text and reason in caplog.text
+    assert not (tmp_path / "media").exists() or list((tmp_path / "media").glob("sticker_*.png")) == []
 
 
 @pytest.mark.parametrize("uia, grab_error, reason", [

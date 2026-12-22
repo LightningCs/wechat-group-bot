@@ -13,6 +13,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
+from PIL import Image, ImageChops, ImageStat
+
 from wechat_group_bot.config import DEFAULT_MEDIA_DIR
 from wechat_group_bot.models import (FILE_MSG, IMAGE_MSG, STICKER_MSG, SYSTEM_MSG, TEXT_MSG, GroupInfo, NewMessage,
                                      SendResult)
@@ -37,6 +39,117 @@ _STICKER_ROW_CLASS = "mmui::ChatBubbleItemView"
 # 表情只在它仍是最新消息时才截得到，所以不翻太多屏（数值与库的 EmojiMessage.capture 相同）
 _STICKER_SETTLE_SECONDS = 0.6
 _STICKER_MAX_SCROLLS = 8
+
+# ---- 表情截图的裁剪与检查（见 _crop_sticker_bubble、_is_black_image）----
+# 「空白像素」的判据与库的 EmojiMessage._crop_bubble_from_row 相同：很亮、且几乎不带颜色的像素是聊天气泡周围的空白
+_BLANK_BRIGHTNESS = 235
+_BLANK_COLOR_SPREAD = 22
+# 一列里非空白像素的比例低于它就不算「有内容」：零星的几个像素是昵称文字的笔画、滚动条之类的噪点
+_CONTENT_FRACTION = 0.05
+# 相邻的两片内容相隔不超过这么多像素时算同一片（文字的笔画之间、表情内部的细缝都比它窄）
+_CONTENT_GAP = 6
+# 窄于这么多像素的一片内容是滚动条、分隔线之类的噪点，不是表情
+_MIN_BUBBLE_WIDTH = 10
+# 整行截图里非空白像素的占比超过它，说明背景本身就不是空白（深色模式，或锁屏时截到的黑屏），无从区分头像与表情
+_MAX_ROW_CONTENT_FRACTION = 0.9
+# 表情上方细窄的文字行（群聊里显示的发送者昵称、时间分隔）的高度上限；表情本身比它高得多
+_CAPTION_MAX_HEIGHT = 40
+# 截出来的表情四周保留的空白（像素），与库的裁剪相同
+_BUBBLE_PADDING = 4
+# 截出来的表情任一边小于这么多像素就认为不是表情（与库的 EmojiMessage.capture 的判断相同）
+_STICKER_MIN_SIDE = 50
+
+
+def _content_mask(image: Image.Image) -> Image.Image:
+    """标记 RGB 截图里「非空白」像素的掩码（255 = 非空白，0 = 空白）；空白像素的判据见 _BLANK_BRIGHTNESS。"""
+    red, green, blue = image.split()
+    brightest = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+    darkest = ImageChops.darker(ImageChops.darker(red, green), blue)
+    bright = brightest.point(lambda value: 255 if value > _BLANK_BRIGHTNESS else 0)
+    pale = ImageChops.subtract(brightest, darkest).point(lambda value: 255 if value < _BLANK_COLOR_SPREAD else 0)
+    return ImageChops.invert(ImageChops.multiply(bright, pale))
+
+
+def _content_spans(flags: list[bool], max_gap: int) -> list[tuple[int, int]]:
+    """把一串按位置排列的标记（每一列或每一行是否「有内容」）合并成连续的区间，返回 [(起点, 终点)]（都含端点）。
+
+    两段内容之间相隔不超过 max_gap 个位置时并成一段：文字的笔画之间、头像内部的细缝都不该把它们拆开。
+    """
+    spans: list[tuple[int, int]] = []
+    for position, flag in enumerate(flags):
+        if not flag:
+            continue
+        if spans and position - spans[-1][1] <= max_gap:
+            spans[-1] = (spans[-1][0], position)
+        else:
+            spans.append((position, position))
+    return spans
+
+
+def _has_content(along: Image.Image, fraction: float) -> list[bool]:
+    """把单行（或单列）的掩码换算成「这个位置有没有内容」：非空白像素的占比超过 fraction 才算有（0 表示有一个像素就算）。"""
+    return [value > fraction * 255 for value in along.tobytes()]
+
+
+def _is_black_image(image: Image.Image) -> bool:
+    """整张图是否没有一点亮于深黑的像素（锁屏时截到的就是这样的画面）。"""
+    return image.convert("L").getextrema()[1] < 24
+
+
+def _is_caption_band(rgb: Image.Image, mask: Image.Image, bubble: tuple[int, int], band: tuple[int, int]) -> bool:
+    """表情上方的一段内容是不是细窄的灰色文字行（发送者昵称、时间分隔），而不是表情的一部分。
+
+    只凭高度分不清昵称与文字类表情的第一行，所以再看颜色：昵称和时间分隔是界面用的灰色小字（不深也不鲜艳），
+    而表情里的文字通常是深色的，图案是彩色的。
+    """
+    if band[1] - band[0] + 1 > _CAPTION_MAX_HEIGHT:
+        return False
+    box = (bubble[0], band[0], bubble[1] + 1, band[1] + 1)
+    red, green, blue = ImageStat.Stat(rgb.crop(box), mask=mask.crop(box)).mean
+    return 90 <= (red + green + blue) / 3 <= 215 and max(red, green, blue) - min(red, green, blue) < 45
+
+
+def _crop_sticker_bubble(row: Image.Image) -> Image.Image | None:
+    """从消息行的整行截图里裁出表情本身（去掉发送者的头像与昵称）；定位不到表情时返回 None。
+
+    UIA 给出的是整行的矩形，里面还有发送者的头像与昵称：它们与提问无关，也不该交给模型。
+    做法与库的 EmojiMessage.capture 相同——把很亮且几乎不带颜色的像素当作空白，按列找出成片的非空白区域，
+    最左侧的一片是头像，头像右边的一片才是对方发来的表情。库里的裁剪是私有方法（挂在真实的消息对象上），
+    这里不依赖它，按同样的判据实现，并多做一步：去掉表情上方细窄的灰色文字行（群聊里的发送者昵称）。
+    只适用于浅色背景：背景本身就不是空白时（深色模式、锁屏截到的黑屏），整行都会被当成内容，
+    无从区分头像与表情；裁出来的内容整块全黑时也不是正常的表情画面。这两种情况都返回 None，由调用方放弃这次截图。
+    """
+    width, height = row.size
+    rgb = row.convert("RGB")
+    mask = _content_mask(rgb)
+    if mask.histogram()[255] > width * height * _MAX_ROW_CONTENT_FRACTION:
+        return None
+    # 按列统计整列上下非空白像素的占比（占比太低的列是昵称文字的笔画，不算）：头像占的几列与表情占的几列
+    # 之间隔着空白，所以是分开的两片
+    columns = [span for span in _content_spans(
+        _has_content(mask.resize((width, 1), Image.Resampling.BOX), _CONTENT_FRACTION), _CONTENT_GAP)
+               if span[1] - span[0] >= _MIN_BUBBLE_WIDTH]
+    if not columns:
+        return None
+    # 对方发来的表情在左侧头像的右边：最左边的一片内容从行的很靠左处开始，那是头像，表情是它右边的那一片；
+    # 没有头像时（第一片内容不在行的最左侧，或整行只有一片内容）第一片就是表情
+    bubble = columns[1] if len(columns) > 1 and columns[0][0] < width * 0.15 else columns[0]
+    # 只看表情所占的那几列，按行统计：表情上方细窄的灰色文字行是昵称或时间分隔，去掉（最多两行），其余的内容是表情
+    strip = mask.crop((bubble[0], 0, bubble[1] + 1, height))
+    # 行的判据放得很宽（有一个非空白像素就算）：文字类表情的一行字只占几行高，不能漏掉
+    bands = _content_spans(_has_content(strip.resize((1, height), Image.Resampling.BOX), 0), _CONTENT_GAP)
+    for _ in range(2):
+        if len(bands) > 1 and _is_caption_band(rgb, mask, bubble, bands[0]):
+            bands.pop(0)
+    if not bands:
+        return None
+    content = rgb.crop((bubble[0], bands[0][0], bubble[1] + 1, bands[-1][1] + 1))
+    # 整块内容全黑：不是正常的表情画面（锁屏、窗口被遮挡时截到的），交给人看也没有意义
+    if _is_black_image(content):
+        return None
+    left, top = max(0, bubble[0] - _BUBBLE_PADDING), max(0, bands[0][0] - _BUBBLE_PADDING)
+    right, bottom = min(width, bubble[1] + _BUBBLE_PADDING + 1), min(height, bands[-1][1] + _BUBBLE_PADDING + 1)
+    return rgb.crop((left, top, right, bottom))
 
 
 def _load_quick_send() -> Callable[[str, str], object]:
@@ -221,7 +334,9 @@ class WechatautoReplicaAdapter:
 
         微信 4.x 把表情包内容加密存放，无法从数据库取出表情文件，只能对屏幕上显示的那条消息截图，
         做法与库的 EmojiMessage.capture 相同：打开群会话 → 用 UIA 引擎找到最新一条「动画表情」消息行 →
-        按它的屏幕矩形截图，保存到 media_dir。所以只有该表情仍是这个群的最新消息时才截得到它。
+        按它的屏幕矩形截图 → 从整行截图里裁出表情本身（去掉发送者的头像与昵称，见 _crop_sticker_bubble），
+        保存到 media_dir。所以只有该表情仍是这个群的最新消息时才截得到它。
+        裁出来的画面太小或全黑（锁屏、定位到了别的文字行等）时不保存，按失败处理。
         每一步失败都返回 None 并记录原因（问答层据此照常只回答文字）；stickers.recognize_received 关闭时直接返回 None。
         """
         if not self._recognize_received:
@@ -248,7 +363,12 @@ class WechatautoReplicaAdapter:
             if found is None:
                 raise RuntimeError("没有找到动画表情消息")
             _, _, rect = found
-            image = gui._grab_screen((rect.left, rect.top, rect.right, rect.bottom))
+            image = _crop_sticker_bubble(gui._grab_screen((rect.left, rect.top, rect.right, rect.bottom)))
+            if image is None:
+                raise RuntimeError(f"无法从消息行截图里定位到可用的表情：截图全黑或背景不是浅色（{rect.right - rect.left}"
+                                   f"×{rect.bottom - rect.top}）")
+            if min(image.size) < _STICKER_MIN_SIDE:
+                raise RuntimeError(f"截到的内容过小（{image.width}×{image.height}），不是表情画面")
             path = Path(self._media_dir) / f"sticker_{int(time.time() * 1000)}.png"
             path.parent.mkdir(parents=True, exist_ok=True)
             image.save(path)

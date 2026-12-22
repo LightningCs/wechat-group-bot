@@ -14,7 +14,8 @@ from wechat_group_bot.adapter.fake import FakeAdapter
 from wechat_group_bot.agent import qa as qa_module
 from wechat_group_bot.agent.stickers import StickerLibrary
 from wechat_group_bot.agent.qa import (ANSWERED, LLM_FAILED, SEND_FAILED, SKIPPED_QUIET,
-                                       SKIPPED_RATE_LIMIT, SKIPPED_STALE, STICKER_ONLY_ANSWER, AnswerService)
+                                       SKIPPED_RATE_LIMIT, SKIPPED_STALE, STICKER_ONLY_ANSWER,
+                                       STICKER_SCREENSHOT_LABEL, AnswerService)
 from wechat_group_bot.config import KeywordRule
 from wechat_group_bot.core.ratelimit import RateLimiter
 from wechat_group_bot.utils import images as images_module
@@ -602,7 +603,20 @@ def test_recent_sticker_is_captured_and_sent_with_the_question(tmp_path, db):
     assert messages[:-1] == [{"role": "user", "content": "甲: [表情包]"}, {"role": "user", "content": "甲: 哈哈"}]
     content = messages[-1]["content"]
     assert content[0] == {"type": "text", "text": "【本次提问】这是什么表情"}
+    # 截图前面有一句说明（与图片放在同一条消息里）：截图只是聊天窗口里的一块画面，不说明的话模型不知道它是什么
+    assert content[1] == {"type": "text", "text": STICKER_SCREENSHOT_LABEL}
     assert _sent_image(content).size == (4, 3)
+
+
+def test_the_sticker_screenshot_label_is_dropped_with_the_image_when_falling_back_to_text(
+        tmp_path, db, caplog):
+    # 带图的请求失败、退回纯文字重试时，说明截图的那句话也要一起去掉：否则模型会看到「有一条截图」却找不到图
+    env = _make_env(tmp_path, db, stickers={"recognize_received": True}, llm=ImageRejectingLLM("这是回答"))
+    env.adapter.captured_sticker = _attachment(tmp_path, "sticker_1.png", png_bytes())
+    context = [msg("", seq=1, msg_type="动画表情")]
+    with caplog.at_level(logging.WARNING, logger="wechat_group_bot.qa"):
+        assert env.service.answer(msg("@小助手 这是什么表情", seq=2), "这是什么表情", context, now=TEST_NOW) == ANSWERED
+    assert env.llm.calls[1][1][-1] == {"role": "user", "content": "【本次提问】这是什么表情"}
 
 
 def test_sticker_capture_failure_only_answers_the_text(tmp_path, db, caplog):

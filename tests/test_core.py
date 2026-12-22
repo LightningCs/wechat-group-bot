@@ -15,7 +15,11 @@ RULES = [
 def test_extract_question_by_mention_and_prefix():
     assert extract_question(msg("@小助手 你是谁"), "小助手", ()) == "你是谁"
     assert extract_question(msg("问 今天几号"), "小助手", ("问 ",)) == "今天几号"
-    assert extract_question(msg("@小助手"), "小助手", ()) is None
+    # 只 @ 昵称、没有其余内容时返回空字符串（被 @ 了但没说话），与没有触发（None）区分开
+    assert extract_question(msg("@小助手"), "小助手", ()) == ""
+    assert extract_question(msg("@小助手，"), "小助手", ()) == ""
+    # 只有前缀、没有问题文本仍然视为没有触发：等待补充的规则只针对 @
+    assert extract_question(msg("问 "), "小助手", ("问 ",)) is None
     assert extract_question(msg("@小助手\u2005你好"), "小助手", ()) == "你好"
 
 
@@ -36,7 +40,7 @@ def test_extract_question_mention_needs_separator_after_nickname():
     assert extract_question(msg("@小助手\u00a0在吗"), "小助手", ()) == "在吗"
     assert extract_question(msg("@小助手：在吗"), "小助手", ()) == "在吗"
     assert extract_question(msg("@小助手，在吗"), "小助手", ()) == "在吗"
-    assert extract_question(msg("@小助手"), "小助手", ()) is None
+    assert extract_question(msg("@小助手"), "小助手", ()) == ""
     # 反过来，长昵称的消息不会被短昵称截断；昵称里的正则特殊字符按字面匹配
     assert extract_question(msg("@小助手2 在吗"), "小助手2", ()) == "在吗"
     assert extract_question(msg("@小+助手 在吗"), "小+助手", ()) == "在吗"
@@ -60,6 +64,9 @@ def test_route(tmp_path):
     cfg = write_config(tmp_path, keywords=RULES)
     assert route(msg("@小助手 你好"), cfg).kind == "qa"
     assert route(msg("@小助手 你好"), cfg).question == "你好"
+    # 只 @ 没说话也是问答路由（问题文本为空），由主循环决定是等待补充还是立即按提示语回答；
+    # 不能因为问题为空把它重新归为普通消息
+    assert route(msg("@小助手"), cfg) == Route("qa", question="")
     assert route(msg("服务器故障"), cfg).kind == "keyword"
     assert route(msg("服务器故障"), cfg).rule.id == "r2"
     assert route(msg("吃了吗"), cfg).kind == "sample"

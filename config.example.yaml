@@ -9,6 +9,9 @@ qa:
   context_messages: 10
   anonymize_context: false
   max_question_age_minutes: 10
+  # 只 @ 了智能体、没带问题文本时，等待同一人补充问题的秒数：补充的那句话当作问题回答；
+  # 到期仍没补充，也会针对这次 @ 回应一句。设为 0 表示不等待、立即回应
+  mention_followup_seconds: 15
   max_reply_chars: 800
   # 提问附带附件：在提问之前的最近 attachment_lookback_messages 条消息里，查找距提问不超过
   # attachment_max_age_minutes 分钟的图片与文件，各取最近的一个，随问题一起交给模型

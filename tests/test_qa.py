@@ -13,9 +13,9 @@ from tests.helpers import TEST_NOW, FakeLLM, OrderedAdapter, index_stickers, msg
 from wechat_group_bot.adapter.fake import FakeAdapter
 from wechat_group_bot.agent import qa as qa_module
 from wechat_group_bot.agent.stickers import StickerLibrary
-from wechat_group_bot.agent.qa import (ANSWERED, LLM_FAILED, SEND_FAILED, SKIPPED_QUIET,
-                                       SKIPPED_RATE_LIMIT, SKIPPED_STALE, STICKER_ONLY_ANSWER,
-                                       STICKER_SCREENSHOT_LABEL, AnswerService)
+from wechat_group_bot.agent.qa import (ANSWERED, EMPTY_QUESTION_TEXT, LLM_FAILED, SEND_FAILED,
+                                       SKIPPED_QUIET, SKIPPED_RATE_LIMIT, SKIPPED_STALE,
+                                       STICKER_ONLY_ANSWER, STICKER_SCREENSHOT_LABEL, AnswerService)
 from wechat_group_bot.config import KeywordRule
 from wechat_group_bot.core.ratelimit import RateLimiter
 from wechat_group_bot.utils import images as images_module
@@ -52,6 +52,19 @@ def test_answer_is_sent_and_logged(env):
     assert messages == [{"role": "user", "content": "甲: 大家好"},
                         {"role": "user", "content": "【本次提问】你好"}]
     assert env.db.count_answered_qa_since(0) == 1
+
+
+def test_answer_with_empty_question_uses_the_fixed_prompt(env):
+    # 只 @ 没说话：交给模型的「本次提问」与 qa_log.question 都用固定提示语，让模型结合上下文自然回应
+    question = msg("@小助手", seq=1)
+    context = [msg("大家好", seq=0)]
+    assert env.service.answer(question, "", context, now=TEST_NOW) == ANSWERED
+    assert env.adapter.sent == [("1@chatroom", "这是回答")]
+    assert env.llm.calls[0][1] == [{"role": "user", "content": "甲: 大家好"},
+                                   {"role": "user", "content": f"【本次提问】{EMPTY_QUESTION_TEXT}"}]
+    assert EMPTY_QUESTION_TEXT == "（对方只是 @ 了你，没有说具体内容）"
+    rows = list(env.db._conn.execute("SELECT question, status FROM qa_log"))
+    assert [(r[0], r[1]) for r in rows] == [(EMPTY_QUESTION_TEXT, ANSWERED)]
 
 
 def test_mention_asker_prefix_only_when_enabled(tmp_path, db):

@@ -19,6 +19,7 @@ DEFAULT_LLM_BASE_URL = "http://127.0.0.1:3425/v1"
 DEFAULT_EVOLVE_CRON = "0 * * * *"
 DEFAULT_MEDIA_DIR = "data/media"
 DEFAULT_WELCOME_COOLDOWN_MINUTES = 10
+DEFAULT_MENTION_FOLLOWUP_SECONDS = 15
 DEFAULT_WELCOME_INSTRUCTION = "简短友好，一两句话，介绍自己能帮忙做什么"
 DEFAULT_CHATTER_INTERVAL_MINUTES = 5
 DEFAULT_CHATTER_MESSAGES_PER_BURST = 2
@@ -73,6 +74,7 @@ class Config:
     context_messages: int
     anonymize_context: bool
     max_question_age_minutes: int
+    mention_followup_seconds: int
     max_reply_chars: int
     attachment_lookback_messages: int
     attachment_max_age_minutes: int
@@ -410,6 +412,11 @@ def load_config(path: str | Path) -> Config:
         context_messages=int(_get_opt(raw, ("qa", "context_messages"), 10)),
         anonymize_context=bool(_get_opt(raw, ("qa", "anonymize_context"), False)),
         max_question_age_minutes=int(_get_opt(raw, ("qa", "max_question_age_minutes"), 10)),
+        # 只 @ 没说话后等待同一发送者补充问题的最长秒数：0 表示不等待，立即按「只 @ 没说话」回答；
+        # 负数会让截止时间落到触发之前，带小数的值若放行会被悄悄截断
+        mention_followup_seconds=_parse_non_negative_int(
+            _get_opt(raw, ("qa", "mention_followup_seconds"), DEFAULT_MENTION_FOLLOWUP_SECONDS),
+            "qa.mention_followup_seconds"),
         # 回复长度的上限为 0 时每条回复都会被截成空串，负数会让切片丢掉末尾几个字：必须是正整数
         max_reply_chars=_parse_positive_int(
             _get_opt(raw, ("qa", "max_reply_chars"), 800), "qa.max_reply_chars"),

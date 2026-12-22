@@ -247,6 +247,24 @@ def test_max_reply_chars_defaults_to_800(tmp_path):
     assert load_config(_write(tmp_path, _base())).max_reply_chars == 800
 
 
+def test_mention_followup_seconds_defaults_to_15_and_can_be_overridden(tmp_path):
+    # 只 @ 没说话后等待同一人补充问题的秒数：默认 15；0 表示不等待，立即回答
+    assert load_config(_write(tmp_path, _base())).mention_followup_seconds == 15
+    for value, expected in ((0, 0), ("30", 30), (5, 5)):
+        data = _base()
+        data["qa"] = {"mention_followup_seconds": value}
+        assert load_config(_write(tmp_path, data)).mention_followup_seconds == expected
+
+
+@pytest.mark.parametrize("value", ["", "abc", -1, 1.5, True, [15]])
+def test_invalid_mention_followup_seconds_is_rejected(tmp_path, value):
+    # 负数会让截止时间落到触发之前，带小数的值若放行会被 int() 悄悄截断：在加载配置时拦下并指出字段名
+    data = _base()
+    data["qa"] = {"mention_followup_seconds": value}
+    with pytest.raises(ConfigError, match="qa.mention_followup_seconds"):
+        load_config(_write(tmp_path, data))
+
+
 # ---- 新成员欢迎 ----
 
 def test_welcome_settings_have_defaults_and_can_be_overridden(tmp_path):

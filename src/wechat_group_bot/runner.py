@@ -16,6 +16,7 @@ import queue
 import threading
 import time
 import zlib
+from dataclasses import dataclass
 from typing import Callable
 
 from wechat_group_bot.adapter.base import WeChatAdapter
@@ -128,6 +129,16 @@ class MessageListener:
             self._stop.wait(self._interval_seconds)
 
 
+@dataclass(frozen=True)
+class _PendingMention:
+    """一条只 @ 了智能体、还没说话的待定消息：等同一发送者随后补充一句话，或到期后按固定提示语回答。
+
+    只保存在内存里，程序重启后丢失：重启后这条只 @ 的消息不再补答，可以接受（与重启后的游标一致）。
+    """
+    message: NewMessage
+    deadline: float
+
+
 class Runner:
     def __init__(self, cfg: Config, db: Database, adapter: WeChatAdapter, qa: AnswerService,
                  evolver: Evolver, limiter: RateLimiter, clock: Callable[[], float] = time.time,
@@ -143,6 +154,9 @@ class Runner:
         self._welcome = welcome
         self._chatter = chatter
         self._stickers = stickers
+        # 只 @ 了智能体、还没说话的消息，按 (群 ID, 发送者 ID) 记录，等同一发送者随后补充一句话。
+        # 只在内存中（重启后丢失可以接受）；监听线程不碰它，只在主线程处理消息与周期性检查时读写
+        self._pending_mentions: dict[tuple[str, str], _PendingMention] = {}
 
     def startup(self) -> dict[str, int]:
         """启动时恢复重启前的限流计数，并以每个群当前最新的消息为起点，不处理历史消息。
@@ -248,18 +262,42 @@ class Runner:
             log.exception("[runner] handle_failed group_id=%s sort_seq=%s", group_id, message.sort_seq)
 
     def _periodic_checks(self) -> None:
-        """一轮消息处理完之后的周期性检查：逐个群检查是否到了主动发言的时机、按扫描间隔检查表情包目录、
-        按计划触发风格进化。各项检查自己处理出错的情况，互不影响。"""
+        """一轮消息处理完之后的周期性检查：先回答已到期的待定 @（只 @ 没说话、也没等到补充的消息），
+        再逐个群检查是否到了主动发言的时机、按扫描间隔检查表情包目录、按计划触发风格进化。
+        各项检查自己处理出错的情况，互不影响。"""
+        self._answer_expired_mentions(self._clock())
         self._maybe_chatter()
         self._maybe_scan_stickers(self._clock())
         self._maybe_evolve(self._clock())
 
     def _handle(self, message: NewMessage, now: float) -> None:
+        # 先把已经过期的待定 @ 按「只 @ 没说话」回答掉：超过截止时间才补来的文本不能合并进那条 @
+        self._answer_expired_mentions(now)
         decision = route(message, self._cfg)
+        # @ 之后同一发送者补的一句话：把这句话当作提问（问题就是它的正文，上下文取到这条为止），走普通问答流程
+        # （限流、时效、游标照常）。它优先于关键词匹配与对话窗口内的 converse，也不写入群聊样本。
+        # 只有空白的消息不算补充的话，待定 @ 继续等到期
+        key = (message.group_id, message.sender_id)
+        pending = self._pending_mentions.get(key) if decision.kind in ("keyword", "sample") else None
+        if pending is not None and message.text.strip():
+            del self._pending_mentions[key]
+            log.info("[runner] mention_followup_merged group_id=%s sender_id=%s sort_seq=%s mention_sort_seq=%s",
+                     message.group_id, message.sender_id, message.sort_seq, pending.message.sort_seq)
+            self._answer_question(message, message.text, now)
+            return
         if decision.kind == "qa":
-            # 回复发出去之后打开对话窗口：提问者紧接着的追问不需要 @ 也会得到回复
-            if self._qa.answer(message, decision.question, self._context_for(message), now) == ANSWERED:
-                self._open_window(message.group_id)
+            if decision.question:
+                self._answer_question(message, decision.question, now)
+            elif self._cfg.mention_followup_seconds > 0:
+                # 只 @ 没说话：先记为待定，等同一发送者补一句话；到期仍没补充再按固定提示语回答一次。
+                # 同一人再次只 @ 时覆盖原来的记录，截止时间从新的这条重新算
+                deadline = now + self._cfg.mention_followup_seconds
+                self._pending_mentions[key] = _PendingMention(message, deadline)
+                log.info("[runner] mention_pending group_id=%s sender_id=%s sort_seq=%s deadline=%s",
+                         message.group_id, message.sender_id, message.sort_seq, deadline)
+            else:
+                # 配置为 0 秒：不等待补充，立即按「只 @ 没说话」回答
+                self._answer_question(message, "", now)
         elif decision.kind == "keyword":
             self._handle_keyword(message, decision.rule, now)
         elif decision.kind == "welcome":
@@ -275,14 +313,38 @@ class Runner:
             self._db.add_chat_sample(message.group_id, self._alias(message.sender_id),
                                      message.text, message.msg_time, now)
             # 对话窗口内的普通消息：照常写入群聊样本（它也是群成员的新消息），然后直接回复，不需要 @。
-            # 是否在窗口内、窗口的回复条数是否用完由活跃服务按群记录，回复占用的也是活跃额度而不是问答额度。
-            # 停机期间积压的旧消息只写样本、不回复：对话窗口可能是重启前留下的，回复一条一小时前的消息只会让人莫名其妙
+            # 是否在窗口内、窗口的回复条数是否用完由活跃服务按群记录；回复计入问答的每小时额度
+            # （见 ChatterService.converse）。停机期间积压的旧消息只写样本、不回复：
+            # 对话窗口可能是重启前留下的，回复一条一小时前的消息只会让人莫名其妙
             if (self._chatter is not None and self._chatter.in_window(message.group_id, now)
                     and not is_stale(message, now, self._cfg.max_question_age_minutes)
                     and self._chatter.window_replies_used(message.group_id)
                     < self._cfg.chatter_max_replies_per_window):
                 self._chatter.converse(message, self._context_for(message), now)
         # media（图片、文件）没有对应分支：这类消息只用于问答上下文，既不回复也不写群聊样本
+
+    def _answer_question(self, message: NewMessage, question: str, now: float) -> None:
+        """走问答流程回答一个问题（问题文本为空时由问答服务换成固定提示语）。
+
+        回复发出去之后打开这个群的对话窗口：提问者紧接着的追问不需要 @ 也会得到回复。
+        """
+        if self._qa.answer(message, question, self._context_for(message), now) == ANSWERED:
+            self._open_window(message.group_id)
+
+    def _answer_expired_mentions(self, now: float) -> None:
+        """截止时间已过、还没等到同一发送者补充的待定 @：按「只 @ 没说话」回答一次并清除。
+
+        在主线程处理每条消息之前与每轮周期性检查时调用；每条待定记录各自兜住异常，
+        回答某一条出错不影响当前消息与后面的消息，也不会反复重试（记录已经清除）。
+        """
+        expired = [(key, pending) for key, pending in self._pending_mentions.items() if pending.deadline <= now]
+        for key, pending in expired:
+            del self._pending_mentions[key]
+            try:
+                self._answer_question(pending.message, "", now)
+            except Exception:
+                log.exception("[runner] handle_failed group_id=%s sort_seq=%s",
+                              pending.message.group_id, pending.message.sort_seq)
 
     def _context_for(self, message: NewMessage) -> list[NewMessage]:
         """提问之前的最近若干条消息；多取一条是为了把提问本身排除掉。"""

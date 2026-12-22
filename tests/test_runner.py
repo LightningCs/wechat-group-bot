@@ -11,7 +11,7 @@ from tests.helpers import TEST_NOW, FakeLLM, index_stickers, msg, png_bytes, wri
 from wechat_group_bot.adapter.fake import FakeAdapter
 from wechat_group_bot.agent.chatter import ChatterService
 from wechat_group_bot.agent.evolve import Evolver
-from wechat_group_bot.agent.qa import AnswerService
+from wechat_group_bot.agent.qa import EMPTY_QUESTION_TEXT, AnswerService
 from wechat_group_bot.agent.stickers import StickerLibrary
 from wechat_group_bot.agent.welcome import WelcomeService
 from wechat_group_bot.core.ratelimit import RateLimiter
@@ -962,3 +962,200 @@ def test_a_failure_to_advance_the_cursor_does_not_stop_the_main_loop(tmp_path, d
     assert "[runner] tick_failed" in caplog.text and "数据库只读" in caplog.text
     assert db.count_chat_samples_since(0) == 0  # 游标没能推进的那条消息没有被处理
     assert env.adapter.sent == [("1@chatroom", "回答")] and db.get_cursor("1@chatroom") == 2
+
+
+# ---- 只 @ 没说话，以及 @ 之后补充的一句话 ----
+
+def _qa_questions(db):
+    """qa_log 里每条记录的 (question, status)，按写入顺序。"""
+    return [(row[0], row[1]) for row in db._conn.execute("SELECT question, status FROM qa_log ORDER BY id")]
+
+
+def test_bare_mention_is_answered_once_after_the_followup_window_expires(tmp_path, db, caplog):
+    # 只 @ 没说话：先不回答，等同一发送者补充问题；等到期仍没人补充，就按「只 @ 没说话」回答一次。
+    # 交给模型的「本次提问」与 qa_log.question 都是固定提示语
+    env = make_env(tmp_path, db, llm=FakeLLM("在的，有什么可以帮你"))
+    env.runner.startup()
+    env.adapter.add(msg("@小助手", seq=1))
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.runner"):
+        assert env.runner.tick() == 1
+    assert env.adapter.sent == [] and env.llm.calls == []
+    assert "[runner] mention_pending group_id=1@chatroom sender_id=wxid_a" in caplog.text
+    assert db.count_chat_samples_since(0) == 0  # 只 @ 的触发消息不写群聊样本
+    # 默认等 15 秒：差 1 秒时不回答，正好到截止时间时回答
+    env.clock[0] = TEST_NOW + 14
+    assert env.runner.tick() == 0
+    assert env.adapter.sent == []
+    env.clock[0] = TEST_NOW + 15
+    assert env.runner.tick() == 0
+    assert env.adapter.sent == [("1@chatroom", "在的，有什么可以帮你")]
+    assert env.llm.calls[0][1][-1]["content"] == f"【本次提问】{EMPTY_QUESTION_TEXT}"
+    assert _qa_questions(db) == [(EMPTY_QUESTION_TEXT, "answered")]
+    # 只回答一次：待定 @ 已经清除，之后不会再回答
+    env.clock[0] = TEST_NOW + 16
+    assert env.runner.tick() == 0
+    assert len(env.adapter.sent) == 1 and len(env.llm.calls) == 1
+
+
+def test_followup_from_the_same_sender_is_merged_into_the_question(tmp_path, db, caplog):
+    # @ 之后 10 秒同一发送者补了一句话：把这句话当作问题走普通问答流程，只回答一次，待定 @ 清除
+    env = make_env(tmp_path, db, llm=FakeLLM("一起斗图"))
+    env.runner.startup()
+    env.adapter.add(msg("@小助手", seq=1))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == []
+    env.clock[0] = TEST_NOW + 10
+    env.adapter.add(msg("和我们一起斗图", seq=2))
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.runner"):
+        assert env.runner.tick() == 1
+    assert "[runner] mention_followup_merged group_id=1@chatroom sender_id=wxid_a" in caplog.text
+    assert env.adapter.sent == [("1@chatroom", "一起斗图")]
+    # 问题就是补充的这句话；上下文取到这条消息为止（只 @ 的那条作为上一条群消息）
+    assert env.llm.calls[0][1] == [{"role": "user", "content": "甲: @小助手"},
+                                   {"role": "user", "content": "【本次提问】和我们一起斗图"}]
+    assert _qa_questions(db) == [("和我们一起斗图", "answered")]
+    assert db.count_chat_samples_since(0) == 0  # 合并后的消息按提问处理，不写群聊样本
+    assert db.get_cursor("1@chatroom") == 2
+    # 待定 @ 已清除：过了原来的截止时间也不会再单独回答一次
+    env.clock[0] = TEST_NOW + 30
+    assert env.runner.tick() == 0
+    assert len(env.adapter.sent) == 1 and len(env.llm.calls) == 1
+
+
+def test_text_after_the_deadline_is_not_merged(tmp_path, db):
+    # 超过截止时间才补的文本不合并：待定 @ 先按「只 @ 没说话」回答一次，补的文本按普通消息写入群聊样本
+    env = make_env(tmp_path, db, llm=FakeLLM("只 @ 的回答"))
+    env.runner.startup()
+    env.adapter.add(msg("@小助手", seq=1))
+    assert env.runner.tick() == 1
+    env.clock[0] = TEST_NOW + 15
+    env.adapter.add(msg("超时之后才补充的话", seq=2))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == [("1@chatroom", "只 @ 的回答")]
+    assert _qa_questions(db) == [(EMPTY_QUESTION_TEXT, "answered")]
+    assert db.count_chat_samples_since(0) == 1
+    # 待定 @ 已经清除了：之后再发文本也不会合并进问题
+    env.clock[0] = TEST_NOW + 16
+    env.adapter.add(msg("再说一句", seq=3))
+    assert env.runner.tick() == 1
+    assert len(env.adapter.sent) == 1 and len(env.llm.calls) == 1
+    assert db.count_chat_samples_since(0) == 2
+
+
+def test_mention_followup_zero_answers_the_bare_mention_immediately(tmp_path, db):
+    # qa.mention_followup_seconds = 0：不等待补充，立即按「只 @ 没说话」回答
+    env = make_env(tmp_path, db, llm=FakeLLM("在的"), qa={"mention_followup_seconds": 0})
+    env.runner.startup()
+    env.adapter.add(msg("@小助手", seq=1))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == [("1@chatroom", "在的")]
+    assert env.llm.calls[0][1][-1]["content"] == f"【本次提问】{EMPTY_QUESTION_TEXT}"
+    assert _qa_questions(db) == [(EMPTY_QUESTION_TEXT, "answered")]
+    # 不会留下待定记录：之后同一人发的文本不会被合并
+    env.clock[0] = TEST_NOW + 5
+    env.adapter.add(msg("补充一句", seq=2))
+    assert env.runner.tick() == 1
+    assert len(env.adapter.sent) == 1 and len(env.llm.calls) == 1
+    assert db.count_chat_samples_since(0) == 1
+
+
+def test_followup_from_another_sender_is_not_merged(tmp_path, db):
+    # 待定 @ 只认同一群里的同一发送者：别人说的话照常写样本，到期后仍回答只 @ 的那位
+    env = make_env(tmp_path, db, llm=FakeLLM("只 @ 的回答"))
+    env.runner.startup()
+    env.adapter.add(msg("@小助手", seq=1))
+    assert env.runner.tick() == 1
+    env.clock[0] = TEST_NOW + 5
+    env.adapter.add(msg("我是别人", seq=2, sender="wxid_b", name="乙"))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == [] and env.llm.calls == []
+    assert db.count_chat_samples_since(0) == 1
+    env.clock[0] = TEST_NOW + 15
+    assert env.runner.tick() == 0
+    assert env.adapter.sent == [("1@chatroom", "只 @ 的回答")]
+    assert _qa_questions(db) == [(EMPTY_QUESTION_TEXT, "answered")]
+
+
+def test_media_message_between_bare_mention_and_followup_does_not_break_the_merge(tmp_path, db):
+    # 中间夹一条表情包（图片、文件也一样）不影响合并：它不是文本，不参与合并，也不会清除待定 @
+    env = make_env(tmp_path, db, llm=FakeLLM("看到了"))
+    env.runner.startup()
+    env.adapter.add(msg("@小助手", seq=1))
+    assert env.runner.tick() == 1
+    env.clock[0] = TEST_NOW + 3
+    env.adapter.add(msg("", seq=2, msg_type="动画表情"), msg("看看这个", seq=3))
+    assert env.runner.tick() == 2
+    assert env.adapter.sent == [("1@chatroom", "看到了")]
+    assert env.llm.calls[0][1][-1]["content"] == "【本次提问】看看这个"
+    assert _qa_questions(db) == [("看看这个", "answered")]
+
+
+def test_a_new_bare_mention_from_the_same_sender_overwrites_the_pending_one(tmp_path, db):
+    # 同一 (群, 发送者) 再次只 @：覆盖原来的待定记录，截止时间从新的这条重新算，只回答一次
+    env = make_env(tmp_path, db, llm=FakeLLM("回答"))
+    env.runner.startup()
+    env.adapter.add(msg("@小助手", seq=1))
+    assert env.runner.tick() == 1
+    env.clock[0] = TEST_NOW + 10
+    env.adapter.add(msg("@小助手", seq=2, msg_time=TEST_NOW + 10))
+    assert env.runner.tick() == 1
+    # 原来那条的截止时间（TEST_NOW + 15）到了也不回答：已经被新的记录覆盖
+    env.clock[0] = TEST_NOW + 15
+    assert env.runner.tick() == 0
+    assert env.adapter.sent == []
+    env.clock[0] = TEST_NOW + 24
+    assert env.runner.tick() == 0
+    assert env.adapter.sent == []
+    env.clock[0] = TEST_NOW + 25
+    assert env.runner.tick() == 0
+    assert env.adapter.sent == [("1@chatroom", "回答")]
+    assert _qa_questions(db) == [(EMPTY_QUESTION_TEXT, "answered")]
+    # 回答针对的是后一条 @：上下文里带着前一条只 @ 的消息
+    assert env.llm.calls[0][1][-2] == {"role": "user", "content": "甲: @小助手"}
+
+
+def test_merged_followup_takes_precedence_over_the_conversation_window(tmp_path, db):
+    # 回答之后打开的对话窗口里，只 @ 再补一句话：合并后的提问走普通问答流程（状态 answered），
+    # 不当作窗口内的普通消息去 converse，也不占用窗口内的回复条数
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("回答", "窗口里合并后的回答"),
+                   limit={"min_interval_seconds": [0, 0], "per_group_per_minute": 10})
+    env.runner.startup()
+    env.adapter.add(msg("@小助手 今天几号", seq=1))
+    assert env.runner.tick() == 1
+    assert env.chatter.in_window("1@chatroom", TEST_NOW) is True
+    env.clock[0] = TEST_NOW + 10
+    env.adapter.add(msg("@小助手", seq=2))
+    assert env.runner.tick() == 1
+    env.clock[0] = TEST_NOW + 20
+    env.adapter.add(msg("明天呢", seq=3))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == [("1@chatroom", "回答"), ("1@chatroom", "窗口里合并后的回答")]
+    assert _qa_questions(db) == [("今天几号", "answered"), ("明天呢", "answered")]
+    assert env.chatter.window_replies_used("1@chatroom") == 0
+
+
+def test_merged_followup_goes_through_the_qa_rate_limit(tmp_path, db):
+    # 合并后的提问与普通提问一样受问答限流：限流未通过时记录 skipped_rate_limit，不调用模型、不发送
+    env = make_env(tmp_path, db, llm=FakeLLM("不应被用到"),
+                   limit={"min_interval_seconds": [0, 0], "per_group_hourly": 0})
+    env.runner.startup()
+    env.adapter.add(msg("@小助手", seq=1))
+    assert env.runner.tick() == 1
+    env.clock[0] = TEST_NOW + 10
+    env.adapter.add(msg("补充的问题", seq=2))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == [] and env.llm.calls == []
+    assert _qa_questions(db) == [("补充的问题", "skipped_rate_limit")]
+
+
+def test_merged_followup_is_not_answered_when_stale(tmp_path, db):
+    # 合并后的提问按补充的那条消息的发送时间判断时效：停机积压的旧消息同样不补答
+    env = make_env(tmp_path, db, llm=FakeLLM("不应被用到"))
+    env.runner.startup()
+    env.adapter.add(msg("@小助手", seq=1))
+    assert env.runner.tick() == 1
+    env.clock[0] = TEST_NOW + 10
+    env.adapter.add(msg("很久以前提的问题", seq=2, msg_time=TEST_NOW - 11 * 60))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == [] and env.llm.calls == []
+    assert _qa_questions(db) == [("很久以前提的问题", "skipped_stale")]

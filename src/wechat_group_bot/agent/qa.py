@@ -33,6 +33,9 @@ SEGMENT_CHARS = 500
 # 提示词里标出「本次要回答的那一条」的标记：系统提示词的回答规则要求模型只回应带这个标记的消息。
 # 对话窗口内的回复（见 agent/chatter.py）沿用同一个标记，才能适用同一套回答规则
 QUESTION_MARK = "【本次提问】"
+# 问题文本为空（群友只 @ 了智能体、没说话）时交给模型的「本次提问」，也写进 qa_log.question 便于排查：
+# 让模型知道对方只是 @ 了它，结合上下文自然回应
+EMPTY_QUESTION_TEXT = "（对方只是 @ 了你，没有说具体内容）"
 # 只发表情、没有文字的回复写进 qa_log.answer 的占位符。answer 留空的话，风格进化会把这条「已回答」的记录
 # 当成一个回答为空的样本
 STICKER_ONLY_ANSWER = "[表情包]"
@@ -90,7 +93,10 @@ class AnswerService:
         提问之前紧挨着的图片与文件会随问题一并交给模型；附件拿不到时照常只回答文字，
         带图片的请求失败时也退回只带文字的请求重试一次。
         回复里单独成行的「[表情: 编号]」是表情包请求：文字发出后再发对应的表情图片，整条回复只计一次限流。
+        question 为空表示群友只 @ 了智能体、没说话：改用固定提示语 EMPTY_QUESTION_TEXT 交给模型，并记入 qa_log。
         """
+        if not question:
+            question = EMPTY_QUESTION_TEXT
         if is_stale(msg, now, self._cfg.max_question_age_minutes):
             return self._record(msg, question, "", 0, SKIPPED_STALE)
         allowed, reason = self._limiter.check(msg.group_id, now)

@@ -14,7 +14,7 @@ from wechat_group_bot.adapter.fake import FakeAdapter
 from wechat_group_bot.agent import qa as qa_module
 from wechat_group_bot.agent.stickers import StickerLibrary
 from wechat_group_bot.agent.qa import (ANSWERED, LLM_FAILED, SEND_FAILED, SKIPPED_QUIET,
-                                       SKIPPED_RATE_LIMIT, SKIPPED_STALE, AnswerService)
+                                       SKIPPED_RATE_LIMIT, SKIPPED_STALE, STICKER_ONLY_ANSWER, AnswerService)
 from wechat_group_bot.config import KeywordRule
 from wechat_group_bot.core.ratelimit import RateLimiter
 from wechat_group_bot.utils import images as images_module
@@ -484,7 +484,27 @@ def test_sticker_only_reply_sends_nothing_but_the_image(tmp_path, db):
     assert env.adapter.events == [("image", env.paths[1])]
     # 只发表情的回复同样占一次发送额度
     assert len(env.limiter._recent("1@chatroom", TEST_NOW)) == 1
-    assert _answer_rows(db) == [("", ANSWERED)]
+    # 问答记录里没有文字可存：用占位符代替，风格进化才不会拿到一条回答为空的样本
+    assert _answer_rows(db) == [(STICKER_ONLY_ANSWER, ANSWERED)]
+
+
+@pytest.mark.parametrize("why", ["unknown_id", "file_gone", "send_failed"])
+def test_sticker_only_reply_whose_stickers_all_fail_is_recorded_as_send_failed(tmp_path, db, caplog, why):
+    # 回复只有表情请求，而表情一张都没发出去（编号不存在、文件缺失、发送失败）：群里什么也没出现，
+    # 不能记为已回答——否则风格进化会拿到一条空回答的样本，主循环还会为它打开对话窗口。
+    # 按发送失败记录；因为什么都没发出去，也不占发送额度
+    env = _make_sticker_env(tmp_path, db, adapter=OrderedAdapter(),
+                            llm=FakeLLM("[表情: 99]" if why == "unknown_id" else "[表情: 1]"))
+    if why == "file_gone":
+        Path(env.paths[1]).unlink()
+    if why == "send_failed":
+        env.adapter.image_send_should_fail = True
+    with caplog.at_level(logging.WARNING, logger="wechat_group_bot.qa"):
+        assert env.service.answer(msg("@小助手 来个表情", seq=2), "来个表情", [], now=TEST_NOW) == SEND_FAILED
+    # 只有「发送失败」这一种情况真的去发了（接入层报告失败）；编号不存在、文件缺失时连发都不发
+    assert env.adapter.events == ([("image", env.paths[1])] if why == "send_failed" else [])
+    assert _answer_rows(db) == [(STICKER_ONLY_ANSWER, SEND_FAILED)]
+    assert len(env.limiter._recent("1@chatroom", TEST_NOW)) == 0
 
 
 def test_unknown_or_missing_stickers_only_send_the_text(tmp_path, db, caplog):

@@ -34,6 +34,9 @@ SEGMENT_CHARS = 500
 # 提示词里标出「本次要回答的那一条」的标记：系统提示词的回答规则要求模型只回应带这个标记的消息。
 # 对话窗口内的回复（见 agent/chatter.py）沿用同一个标记，才能适用同一套回答规则
 QUESTION_MARK = "【本次提问】"
+# 只发表情、没有文字的回复写进 qa_log.answer 的占位符。answer 留空的话，风格进化会把这条「已回答」的记录
+# 当成一个回答为空的样本
+STICKER_ONLY_ANSWER = "[表情包]"
 
 
 # 附件处理（下载、解析）的最长等待时间。主循环是单线程的：附件处理得再久，也不能让轮询一直停在这里
@@ -107,6 +110,8 @@ class AnswerService:
             log.error("[qa] llm_empty_reply group_id=%s sort_seq=%s", msg.group_id, msg.sort_seq)
             return self._record(msg, question, "", version, LLM_FAILED)
         text = text[: self._cfg.max_reply_chars]
+        # 只发表情的回复在问答记录里用占位符代替空回答（见 STICKER_ONLY_ANSWER）
+        recorded = STICKER_ONLY_ANSWER if sticker_ids and not text else text
         if sticker_ids:
             # 表情编号不写进问答记录（answer 只存文字），记在日志里便于排查「为什么发了这张图」
             log.info("[qa] stickers_requested group_id=%s sort_seq=%s sticker_ids=%s",
@@ -116,8 +121,8 @@ class AnswerService:
         send_status = self.send_reply(msg.group_id, outgoing, sticker_ids)
         if send_status != "sent":
             status = SKIPPED_QUIET if send_status == "quiet" else SEND_FAILED
-            return self._record(msg, question, text, version, status)
-        return self._record(msg, question, text, version, ANSWERED)
+            return self._record(msg, question, recorded, version, status)
+        return self._record(msg, question, recorded, version, ANSWERED)
 
     def system_prompt(self, version: int, rules: str = REPLY_RULES) -> str:
         """组装系统提示词：人设、风格档案、回答规则，以及表情包清单（表情包库里有可用的表情时）。
@@ -317,7 +322,8 @@ class AnswerService:
         而是等到发送时已进入免打扰时段，这一条并没有发出去。
         第一段文字（只发表情时是第一张发出去的表情）发送成功就计入一次限流，之后的分段与表情不再重复记录。
         文字没发出去时不接着发表情。表情发不出去（编号不存在、文件缺失、发送失败）只记录日志，
-        不影响已经发出的文字，也不改变这条回复的结果。
+        不影响已经发出的文字，也不改变这条回复的结果；但回复里只有表情、而表情一张都没发出去时，
+        群里什么也没有出现，返回 send_failed——调用方据此记为发送失败，而不是记为已回答。
         """
         self._sleep(self._limiter.wait_seconds())
         now = self._clock()
@@ -345,7 +351,8 @@ class AnswerService:
                     # 只发表情、没有文字的回复同样占一次发送额度
                     self._limiter.record(group_id, now)
                     counted = True
-        return "sent"
+        # 文字与表情都没有发出去（回复只有表情而表情全部失败，或传入的文字只有空白）：群里什么也没出现，按发送失败处理
+        return "sent" if counted else "send_failed"
 
     def _send_segment(self, group_id: str, segment: str) -> bool:
         """发送一段文字，返回是否成功；失败的原因已经记录在日志里。"""

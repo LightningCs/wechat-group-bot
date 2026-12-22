@@ -17,7 +17,7 @@ from typing import Callable
 from wechat_group_bot.adapter.base import WeChatAdapter
 from wechat_group_bot.agent.llm_client import LLMClient
 from wechat_group_bot.agent.persona import RULES_WITHOUT_QUESTION_MARK, build_context_messages
-from wechat_group_bot.agent.qa import QUESTION_MARK, AnswerService
+from wechat_group_bot.agent.qa import QUESTION_MARK, STICKER_ONLY_ANSWER, AnswerService
 from wechat_group_bot.agent.stickers import StickerLibrary
 from wechat_group_bot.config import Config
 from wechat_group_bot.core.ratelimit import RateLimiter
@@ -197,20 +197,22 @@ class ChatterService:
         sent = 0
         for line, sticker_ids in messages:
             text = line[: self._cfg.max_reply_chars]
+            # 只发表情的那条消息在问答记录里用占位符代替空回答（与问答一致，见 STICKER_ONLY_ANSWER）
+            recorded = STICKER_ONLY_ANSWER if sticker_ids and not text else text
             # 生成与逐条发送都要花时间：每条消息发出前都按当前时刻重新检查免打扰与剩余额度
             allowed, reason = self._limiter.check(group_id, self._clock())
             if not allowed:
                 status = SKIPPED_QUIET if reason == "quiet" else SKIPPED_RATE_LIMIT
-                self._record(group_id, text, version, status)
+                self._record(group_id, recorded, version, status)
                 break
             # 文字发出后再发这条消息带的表情；文字与表情合起来是一条逻辑回复，只计一次活跃额度
             send_status = self._sender.send_reply(group_id, text, sticker_ids)
             if send_status != "sent":
                 # 发送前复查到免打扰时段：这一条没有发出去，属于跳过而不是故障
                 status = SKIPPED_QUIET if send_status == "quiet" else FAILED
-                self._record(group_id, text, version, status)
+                self._record(group_id, recorded, version, status)
                 break
-            self._record(group_id, text, version, SENT)
+            self._record(group_id, recorded, version, SENT)
             sent += 1
         finished = self._clock()
         window_end = None
@@ -284,14 +286,16 @@ class ChatterService:
             return self._record_conversation(msg, "", version, CONVERSATION_LLM_FAILED)
 
         text = text[: self._cfg.max_reply_chars]
+        # 只发表情的回复在问答记录里用占位符代替空回答（与问答一致，见 STICKER_ONLY_ANSWER）
+        recorded = STICKER_ONLY_ANSWER if sticker_ids and not text else text
         send_status = self._sender.send_reply(msg.group_id, text, sticker_ids)
         if send_status != "sent":
             # 发送前复查到免打扰时段：这一条没有发出去，属于跳过而不是故障
             status = CONVERSATION_SKIPPED_QUIET if send_status == "quiet" else CONVERSATION_SEND_FAILED
-            return self._record_conversation(msg, text, version, status)
+            return self._record_conversation(msg, recorded, version, status)
         self._db.set_setting(_setting_key("window_replies", msg.group_id),
                              str(self.window_replies_used(msg.group_id) + 1))
-        return self._record_conversation(msg, text, version, CONVERSATION_ANSWERED)
+        return self._record_conversation(msg, recorded, version, CONVERSATION_ANSWERED)
 
     # ---- 限流状态恢复 ----
     def restore(self, now: float) -> None:

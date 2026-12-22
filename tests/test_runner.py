@@ -2,7 +2,7 @@ import logging
 from datetime import datetime
 from types import SimpleNamespace
 
-from tests.helpers import TEST_NOW, FakeLLM, msg, png_bytes, write_config
+from tests.helpers import TEST_NOW, FakeLLM, index_stickers, msg, png_bytes, write_config
 from wechat_group_bot.adapter.fake import FakeAdapter
 from wechat_group_bot.agent.chatter import ChatterService
 from wechat_group_bot.agent.evolve import Evolver
@@ -45,16 +45,19 @@ def make_env(tmp_path, db, keywords=KEYWORD_RULES, adapter=None, with_welcome=Fa
     adapter = adapter or FakeAdapter()
     llm = llm or FakeLLM("回答")
     limiter = RateLimiter(cfg, randrange=lambda lo, hi: 0)
-    qa = AnswerService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None)
+    # 表情包库只在命令行入口处组装：主循环靠它定期扫描表情包目录
+    stickers = StickerLibrary(db, llm, cfg) if with_stickers else None
+    # 与命令行入口一致：问答服务与活跃服务共用这一个表情包库（同一份索引与清单）
+    qa = AnswerService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None,
+                       stickers=stickers)
     evolver = RecordingEvolver(db, llm, cfg)
     # 欢迎服务与问答服务共用同一个限流器：欢迎语和回答的发送额度才会计在一起
     welcome = (WelcomeService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None)
                if with_welcome else None)
     # 活跃服务自带独立的限流器（不与问答共用）；它使用同一个模型，所以主动发言、窗口内回复与问答按顺序消耗预设回复
-    chatter = (ChatterService(db, adapter, llm, cfg, clock=lambda: clock[0], sleep=lambda s: None)
+    chatter = (ChatterService(db, adapter, llm, cfg, clock=lambda: clock[0], sleep=lambda s: None,
+                              stickers=stickers)
                if with_chatter else None)
-    # 表情包库只在命令行入口处组装：主循环靠它定期扫描表情包目录
-    stickers = StickerLibrary(db, llm, cfg) if with_stickers else None
     runner = Runner(cfg, db, adapter, qa, evolver, limiter, clock=lambda: clock[0], sleep=lambda s: None,
                     welcome=welcome, chatter=chatter, stickers=stickers)
     return SimpleNamespace(cfg=cfg, clock=clock, adapter=adapter, llm=llm, qa=qa, welcome=welcome,
@@ -589,6 +592,19 @@ def test_no_window_is_opened_when_the_reply_is_not_sent(tmp_path, db):
     env.runner.tick()
     assert _statuses(db)[-1] == "skipped_quiet"
     assert db.get_setting("chatter_window_end_1@chatroom") is None
+
+
+def test_no_window_is_opened_when_a_sticker_only_reply_sends_nothing(tmp_path, db):
+    # 回复只有表情请求，而这张表情发不出去（编号不存在）：群里没有出现任何回复，
+    # 记为 send_failed，也不打开对话窗口
+    env = make_env(tmp_path, db, with_chatter=True, with_stickers=True, llm=FakeLLM("[表情: 99]"))
+    index_stickers(tmp_path, db, "a.png")  # 库里有已建立索引的表情，模型才会收到清单、才会写出表情请求
+    env.runner.startup()
+    env.adapter.add(msg("@小助手 来个表情", seq=1))
+    env.runner.tick()
+    assert _statuses(db) == ["send_failed"]
+    assert env.adapter.sent == [] and env.adapter.sent_images == []
+    assert env.chatter.in_window("1@chatroom", env.clock[0]) is False
 
 
 def test_answers_do_not_open_a_window_without_the_chatter_service(tmp_path, db):

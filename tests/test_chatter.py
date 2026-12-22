@@ -10,6 +10,7 @@ from wechat_group_bot.agent.chatter import (
     CONVERSATION_ANSWERED, CONVERSATION_LLM_FAILED, CONVERSATION_SEND_FAILED, CONVERSATION_SKIPPED_QUIET,
     CONVERSATION_SKIPPED_RATE_LIMIT, FAILED, SENT, SKIPPED_QUIET, SKIPPED_RATE_LIMIT, ChatterService,
     parse_burst)
+from wechat_group_bot.agent.qa import STICKER_ONLY_ANSWER
 from wechat_group_bot.agent.stickers import StickerLibrary
 
 GROUP = "1@chatroom"
@@ -505,8 +506,18 @@ def test_burst_can_start_with_a_sticker_only_message(tmp_path, db):
     env = _make_sticker_env(tmp_path, db, adapter=OrderedAdapter(), llm=FakeLLM("[表情: 3]\n第一句"))
     assert env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥")) is True
     assert env.adapter.events == [("image", env.paths[3]), ("text", "第一句")]
-    # 只发表情的那条消息同样记一行（回答为空），同样占一次活跃额度
-    assert _qa_rows(db) == [("", "主动活跃", "", 0, SENT), ("", "主动活跃", "第一句", 0, SENT)]
+    # 只发表情的那条消息同样记一行（回答用占位符，不留空），同样占一次活跃额度
+    assert _qa_rows(db) == [("", "主动活跃", STICKER_ONLY_ANSWER, 0, SENT), ("", "主动活跃", "第一句", 0, SENT)]
+
+
+def test_burst_whose_sticker_only_message_cannot_be_sent_fails_without_a_window(tmp_path, db):
+    # 主动发言的一条消息只有表情请求，而这张表情发不出去（编号不存在）：群里什么都没出现，
+    # 这轮发言按失败记录、到此为止，也不打开对话窗口
+    env = _make_sticker_env(tmp_path, db, adapter=OrderedAdapter(), llm=FakeLLM("[表情: 99]"))
+    assert env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥")) is False
+    assert env.adapter.events == []
+    assert _qa_rows(db) == [("", "主动活跃", STICKER_ONLY_ANSWER, 0, FAILED)]
+    assert env.service.in_window(GROUP, TEST_NOW) is False
 
 
 def test_converse_sends_requested_stickers_after_the_reply(tmp_path, db):
@@ -529,7 +540,19 @@ def test_converse_sticker_only_reply(tmp_path, db):
     env.adapter.events.clear()
     assert env.service.converse(msg("来个表情", seq=2), [msg("在聊", seq=1)], TEST_NOW + 5) == CONVERSATION_ANSWERED
     assert env.adapter.events == [("image", env.paths[1])]
-    assert _qa_rows(db)[-1] == ("甲", "来个表情", "", 0, CONVERSATION_ANSWERED)
+    assert _qa_rows(db)[-1] == ("甲", "来个表情", STICKER_ONLY_ANSWER, 0, CONVERSATION_ANSWERED)
+
+
+def test_converse_whose_only_sticker_cannot_be_sent_fails(tmp_path, db):
+    # 对话窗口内的回复只有表情请求，而这张表情发不出去：记为发送失败，不占窗口的回复条数
+    env = _make_sticker_env(tmp_path, db, adapter=OrderedAdapter(), llm=FakeLLM(BURST_REPLY, "[表情: 99]"))
+    env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥"))
+    env.adapter.events.clear()
+    used = env.service.window_replies_used(GROUP)
+    assert env.service.converse(msg("来个表情", seq=2), [msg("在聊", seq=1)], TEST_NOW + 5) == CONVERSATION_SEND_FAILED
+    assert env.adapter.events == []
+    assert _qa_rows(db)[-1] == ("甲", "来个表情", STICKER_ONLY_ANSWER, 0, CONVERSATION_SEND_FAILED)
+    assert env.service.window_replies_used(GROUP) == used
 
 
 def test_burst_without_a_library_treats_marker_lines_as_plain_text(tmp_path, db):

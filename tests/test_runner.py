@@ -1,8 +1,10 @@
 import logging
+from datetime import datetime
 from types import SimpleNamespace
 
 from tests.helpers import TEST_NOW, FakeLLM, msg, write_config
 from wechat_group_bot.adapter.fake import FakeAdapter
+from wechat_group_bot.agent.chatter import ChatterService
 from wechat_group_bot.agent.evolve import Evolver
 from wechat_group_bot.agent.qa import AnswerService
 from wechat_group_bot.agent.welcome import WelcomeService
@@ -32,20 +34,25 @@ class RecordingEvolver(Evolver):
         return super().run(now)
 
 
-def make_env(tmp_path, db, keywords=KEYWORD_RULES, adapter=None, with_welcome=False, **overrides):
+def make_env(tmp_path, db, keywords=KEYWORD_RULES, adapter=None, with_welcome=False, with_chatter=False,
+             llm=None, **overrides):
     cfg = write_config(tmp_path, keywords=keywords, **overrides)
     clock = [TEST_NOW]
     adapter = adapter or FakeAdapter()
-    llm = FakeLLM("回答")
+    llm = llm or FakeLLM("回答")
     limiter = RateLimiter(cfg, randrange=lambda lo, hi: 0)
     qa = AnswerService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None)
     evolver = RecordingEvolver(db, llm, cfg)
     # 欢迎服务与问答服务共用同一个限流器：欢迎语和回答的发送额度才会计在一起
     welcome = (WelcomeService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None)
                if with_welcome else None)
+    # 活跃服务自带独立的限流器（不与问答共用）；它使用同一个模型，所以主动发言、窗口内回复与问答按顺序消耗预设回复
+    chatter = (ChatterService(db, adapter, llm, cfg, clock=lambda: clock[0], sleep=lambda s: None)
+               if with_chatter else None)
     runner = Runner(cfg, db, adapter, qa, evolver, limiter, clock=lambda: clock[0], sleep=lambda s: None,
-                    welcome=welcome)
+                    welcome=welcome, chatter=chatter)
     return SimpleNamespace(cfg=cfg, clock=clock, adapter=adapter, llm=llm, qa=qa, welcome=welcome,
+                           chatter=chatter,
                            evolver=evolver, runner=runner, db=db)
 
 
@@ -283,3 +290,186 @@ def test_welcome_and_answers_share_the_rate_limit(tmp_path, db):
     assert len(env.llm.calls) == 1
     assert [row[0] for row in db._conn.execute("SELECT status FROM qa_log")] == [
         "answered", "welcome_skipped_rate_limit"]
+
+
+# ---- 主动活跃模式 ----
+
+def _chatter_env(tmp_path, db, *replies, **overrides):
+    """接入了活跃服务的主循环环境；replies 依次是主动发言、窗口内回复与问答所消耗的模型预设回复。"""
+    return make_env(tmp_path, db, with_chatter=True, llm=FakeLLM(*replies), **overrides)
+
+
+def _statuses(db):
+    return [row[0] for row in db._conn.execute("SELECT status FROM qa_log ORDER BY id")]
+
+
+def test_chatter_is_triggered_after_the_interval_when_the_group_has_new_samples(tmp_path, db):
+    env = _chatter_env(tmp_path, db, "主动一\n主动二", "主动三\n主动四")
+    env.runner.startup()
+    env.adapter.add(msg("中午吃啥", seq=1))
+    assert env.runner.tick() == 1
+    # 第一条群聊样本出现后主动发一轮消息；场景只取这段时间的群聊样本（发言人只有编号）
+    assert env.adapter.sent == [("1@chatroom", "主动一"), ("1@chatroom", "主动二")]
+    assert "成员" in env.llm.calls[0][1][0]["content"] and "甲" not in env.llm.calls[0][1][0]["content"]
+    assert _statuses(db) == ["chatter_sent"] * 2
+    # 间隔未满：群里继续有新消息也不再主动发言
+    env.clock[0] = TEST_NOW + 4 * 60
+    env.adapter.add(msg("继续聊", seq=2, msg_time=env.clock[0] - 10))
+    assert env.runner.tick() == 1
+    assert len(env.adapter.sent) == 2 and len(env.llm.calls) == 1
+    # 间隔已满但这段时间群里没有新消息：不发言
+    env.clock[0] = TEST_NOW + 10 * 60
+    assert env.runner.tick() == 0
+    assert len(env.adapter.sent) == 2 and len(env.llm.calls) == 1
+    # 五分钟后有新的样本：再触发一次活跃
+    env.adapter.add(msg("还在吗", seq=3, msg_time=env.clock[0] - 10))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent[2:] == [("1@chatroom", "主动三"), ("1@chatroom", "主动四")]
+    assert len(env.llm.calls) == 2
+    assert _statuses(db) == ["chatter_sent"] * 4
+
+
+def test_messages_inside_the_conversation_window_are_answered_without_mention(tmp_path, db):
+    env = _chatter_env(tmp_path, db, "主动一\n主动二", "回复一", "回复二")
+    env.runner.startup()
+    env.adapter.add(msg("中午吃啥", seq=1))
+    env.runner.tick()  # 主动发言，对话窗口从最后一条主动消息发出后开始
+    env.clock[0] = TEST_NOW + 10
+    env.adapter.add(msg("楼下那家怎么样", seq=2))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == [("1@chatroom", "主动一"), ("1@chatroom", "主动二"), ("1@chatroom", "回复一")]
+    # 窗口内的普通消息照常写入群聊样本（它也是群成员的新消息）；回复记录不计入已回答的问答
+    assert db.count_chat_samples_since(0) == 2
+    assert db.count_answered_qa_since(0) == 0
+    assert _statuses(db)[-1] == "conversation_answered"
+    env.clock[0] = TEST_NOW + 20
+    env.adapter.add(msg("贵吗", seq=3))
+    env.runner.tick()
+    assert env.adapter.sent[-1] == ("1@chatroom", "回复二")
+    # 对话窗口结束后恢复为只响应 @：普通消息只写入样本，不再回复
+    env.clock[0] = TEST_NOW + 60
+    env.adapter.add(msg("那走吧", seq=4))
+    assert env.runner.tick() == 1
+    assert len(env.adapter.sent) == 4 and len(env.llm.calls) == 3
+    assert db.count_chat_samples_since(0) == 4
+    assert _statuses(db) == ["chatter_sent"] * 2 + ["conversation_answered"] * 2
+
+
+def test_window_replies_stop_at_max_replies_per_window(tmp_path, db):
+    env = _chatter_env(tmp_path, db, "主动一\n主动二", "回复一", "回复二", "回复三", "不应被用到")
+    env.runner.startup()
+    env.adapter.add(msg("中午吃啥", seq=1))
+    env.runner.tick()
+    for i in range(4):
+        env.clock[0] = TEST_NOW + 10 + i * 5
+        env.adapter.add(msg(f"第{i + 1}条", seq=2 + i))
+        assert env.runner.tick() == 1
+    # 一个对话窗口内最多回复 3 条：第 4 条只写入样本，不调用模型
+    assert env.adapter.sent == [("1@chatroom", "主动一"), ("1@chatroom", "主动二"),
+                                ("1@chatroom", "回复一"), ("1@chatroom", "回复二"), ("1@chatroom", "回复三")]
+    assert len(env.llm.calls) == 4
+    assert db.count_chat_samples_since(0) == 5
+    assert _statuses(db) == ["chatter_sent"] * 2 + ["conversation_answered"] * 3
+
+
+def test_questions_keywords_and_media_keep_their_handling_inside_the_window(tmp_path, db):
+    # 放宽每分钟上限：同一轮里问答与关键词回复先后各发一条；限流本身在 test_qa.py 里验证
+    env = _chatter_env(tmp_path, db, "主动一\n主动二", "回答", "回复", limit={"per_group_per_minute": 10})
+    env.runner.startup()
+    env.adapter.add(msg("中午吃啥", seq=1))
+    env.runner.tick()
+    # 窗口内的 @ 提问走问答流程（占问答额度，记录为 answered）；关键词命中照常回复规则内容；
+    # 图片只作为问答上下文：它们都不当作窗口内的消息来回复
+    env.adapter.add(msg("@小助手 今天几号", seq=2), msg("服务器故障", seq=3), msg("", seq=4, msg_type="图片"),
+                    msg("普通消息", seq=5))
+    assert env.runner.tick() == 4
+    assert env.adapter.sent == [("1@chatroom", "主动一"), ("1@chatroom", "主动二"), ("1@chatroom", "回答"),
+                                ("1@chatroom", "正在处理"), ("1@chatroom", "回复")]
+    assert _statuses(db) == ["chatter_sent", "chatter_sent", "answered", "conversation_answered"]
+    # 群聊样本只有两条普通文字消息（触发主动发言的那条和窗口内被回复的那条）：提问、关键词命中与图片都不写样本
+    assert db.count_chat_samples_since(0) == 2
+
+
+def test_chatter_and_answers_have_separate_hourly_quotas(tmp_path, db):
+    # 问答额度（limit.per_group_hourly）只有 1 条：主动发言发出 2 条后，@ 提问照常得到回答
+    env = _chatter_env(tmp_path, db, "主动一\n主动二", "回答",
+                       limit={"min_interval_seconds": [0, 0], "per_group_hourly": 1, "per_group_per_minute": 10})
+    env.runner.startup()
+    env.adapter.add(msg("中午吃啥", seq=1))
+    env.runner.tick()
+    env.adapter.add(msg("@小助手 今天几号", seq=2))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == [("1@chatroom", "主动一"), ("1@chatroom", "主动二"), ("1@chatroom", "回答")]
+    # 问答额度只被那条回答占用；主动发言不占问答额度，问答也不占活跃额度
+    assert env.qa.check_rate_limit("1@chatroom", env.clock[0]) == (False, "hourly")
+    assert env.chatter._limiter.check("1@chatroom", env.clock[0]) == (True, "")
+
+
+def test_chatter_does_nothing_when_disabled(tmp_path, db):
+    env = _chatter_env(tmp_path, db, chatter={"enabled": False})
+    env.runner.startup()
+    env.adapter.add(msg("中午吃啥", seq=1))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == [] and env.llm.calls == []
+    assert db.count_chat_samples_since(0) == 1
+    assert _statuses(db) == []
+
+
+def test_chatter_is_skipped_during_quiet_hours(tmp_path, db):
+    env = _chatter_env(tmp_path, db, "主动一\n主动二")
+    env.runner.startup()
+    env.clock[0] = datetime(2026, 12, 21, 23, 30).timestamp()
+    env.adapter.add(msg("夜猫子", seq=1, msg_time=env.clock[0] - 10))
+    assert env.runner.tick() == 1
+    # 免打扰时段内不主动发言，也不留下对话窗口
+    assert env.adapter.sent == [] and env.llm.calls == []
+    assert env.chatter.in_window("1@chatroom", env.clock[0]) is False
+    assert _statuses(db) == []
+
+
+def test_startup_restores_chatter_rate_limit_state(tmp_path, db):
+    # 重启后活跃额度照常生效：最近一小时内发过的活跃消息与窗口内回复要从发送记录里恢复成限流计数
+    for offset in (1800, 1700, 1600, 1500, 1400, 1300):
+        db.add_qa("1@chatroom", "", "主动活跃", "消息", 0, "chatter_sent", now=TEST_NOW - offset)
+    env = _chatter_env(tmp_path, db, "主动一\n主动二")
+    env.runner.startup()
+    env.adapter.add(msg("中午吃啥", seq=1))
+    env.runner.tick()
+    assert env.adapter.sent == [] and env.llm.calls == []
+    assert _statuses(db)[-1] == "chatter_skipped_rate_limit"
+
+
+def test_failing_chatter_does_not_block_the_loop(tmp_path, db, caplog):
+    # 某个群的主动发言出错（如数据库故障）不能影响消息处理，也不能让主循环退出：记录后继续下一轮
+    env = _chatter_env(tmp_path, db)
+    env.runner.startup()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    env.chatter.maybe_start = boom
+    env.adapter.add(msg("普通消息", seq=1))
+    with caplog.at_level(logging.ERROR, logger="wechat_group_bot.runner"):
+        assert env.runner.tick() == 1
+    assert "[runner] chatter_failed group_id=1@chatroom" in caplog.text
+    assert db.count_chat_samples_since(0) == 1
+
+
+def test_scene_samples_are_queried_only_when_the_chatter_interval_has_elapsed(tmp_path, db):
+    # 轮询每几秒一轮：没到发言时间就不查群聊样本，避免每一轮都扫一遍样本表
+    env = _chatter_env(tmp_path, db, "主动一\n主动二", "回复")
+    env.runner.startup()
+    queries = []
+    query = db.chat_samples_since
+    db.chat_samples_since = lambda *args: queries.append(args) or query(*args)
+    env.adapter.add(msg("中午吃啥", seq=1))
+    env.runner.tick()
+    assert len(queries) == 1
+    env.adapter.add(msg("继续聊", seq=2))
+    env.runner.tick()
+    # 只有发言间隔已满的那一轮查过样本；场景取这个群最近 interval_minutes 内、最多 context_messages 条
+    assert queries == [("1@chatroom", TEST_NOW - 5 * 60, 10)]
+    # 免打扰时段内不主动发言：即使间隔已满也不查样本（夜里每一轮轮询都不必扫一遍样本表）
+    env.clock[0] = datetime(2026, 12, 21, 23, 30).timestamp()
+    env.runner.tick()
+    assert len(queries) == 1

@@ -6,15 +6,16 @@ import yaml
 
 from tests.helpers import BASE_CONFIG, install_fake_gateway
 from wechat_group_bot import cli
+from wechat_group_bot.agent.chatter import ChatterService
 from wechat_group_bot.agent.welcome import WelcomeService
 from wechat_group_bot.cli import main, setup_logging
 from wechat_group_bot.config import load_config
 from wechat_group_bot.storage.db import Database
 
 
-def _config_path(tmp_path):
+def _config_path(tmp_path, **overrides):
     path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump(BASE_CONFIG, allow_unicode=True), encoding="utf-8")
+    path.write_text(yaml.safe_dump({**BASE_CONFIG, **overrides}, allow_unicode=True), encoding="utf-8")
     return path
 
 
@@ -148,3 +149,33 @@ def test_run_passes_a_welcome_service_to_the_runner(tmp_path, monkeypatch):
     assert isinstance(welcome, WelcomeService)
     # 欢迎语与问答共用限流：欢迎服务拿到的限流器，必须就是传给主循环（第 6 个位置参数）、问答服务在用的那一个
     assert welcome._limiter is created["args"][5]
+
+
+def test_run_passes_a_chatter_service_with_its_own_rate_limiter_to_the_runner(tmp_path, monkeypatch):
+    # 活跃服务只在命令行入口处组装：漏传不会报错，但群里永远不会有主动发言
+    created = {}
+
+    class RecordingRunner:
+        def __init__(self, *args, **kwargs):
+            created.update(args=args, kwargs=kwargs)
+
+        def run_forever(self):
+            raise KeyboardInterrupt  # 相当于启动后立刻按下 Ctrl+C
+
+    config = str(_config_path(tmp_path, chatter={"max_per_hour": 4, "burst_gap_seconds": 9}))
+    monkeypatch.setattr(cli, "setup_logging", lambda log_path: None)
+    monkeypatch.setattr(cli, "_adapter_for", lambda cfg: SimpleNamespace(check=lambda: (True, "ok")))
+    monkeypatch.setattr(cli, "_open_db", lambda cfg: Database(str(tmp_path / "bot.db")))
+    monkeypatch.setattr(cli, "Runner", RecordingRunner)
+    assert main(["run", "--config", config]) == 0
+    chatter = created["kwargs"].get("chatter")
+    assert isinstance(chatter, ChatterService)
+    # 主动发言不占问答额度：活跃服务的限流器必须独立于问答限流器（传给主循环的第 6 个位置参数），
+    # 每小时上限取 chatter.max_per_hour，发送间隔取 chatter.burst_gap_seconds
+    answer_limiter, chatter_limiter = created["args"][5], chatter._limiter
+    assert chatter_limiter is not answer_limiter
+    assert chatter_limiter.wait_seconds() == 9
+    for _ in range(4):
+        chatter_limiter.record("1@chatroom", 1.0)
+    assert chatter_limiter.check("1@chatroom", 2.0) == (False, "hourly")
+    assert answer_limiter.check("1@chatroom", 2.0) == (True, "")

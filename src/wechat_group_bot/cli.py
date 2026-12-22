@@ -8,6 +8,7 @@ import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from wechat_group_bot.agent.chatter import ChatterService
 from wechat_group_bot.agent.evolve import Evolver
 from wechat_group_bot.agent.llm_client import LLMClient
 from wechat_group_bot.agent.qa import AnswerService
@@ -80,10 +81,12 @@ def cmd_run(args) -> int:
     qa = AnswerService(db, adapter, llm, cfg, limiter)
     evolver = Evolver(db, llm, cfg)
     welcome = WelcomeService(db, adapter, llm, cfg, limiter)
+    # 活跃服务自带独立的限流器（每小时上限取 chatter.max_per_hour）：主动发言不占用问答的发送额度
+    chatter = ChatterService(db, adapter, llm, cfg)
     try:
         # 限流器与 AnswerService、WelcomeService 共用同一个实例：启动时恢复的限流计数才会作用到实际发送上，
         # 欢迎语也才会和问答共用每分钟、每小时的发送额度
-        Runner(cfg, db, adapter, qa, evolver, limiter, welcome=welcome).run_forever()
+        Runner(cfg, db, adapter, qa, evolver, limiter, welcome=welcome, chatter=chatter).run_forever()
     except KeyboardInterrupt:
         log.info("[cli] stopped")
     finally:

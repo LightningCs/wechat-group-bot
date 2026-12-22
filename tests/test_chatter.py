@@ -137,6 +137,22 @@ def test_no_burst_without_new_samples(tmp_path, db):
     assert len(env.adapter.sent) == 2
 
 
+def test_due_reports_whether_the_chatter_interval_has_elapsed(tmp_path, db):
+    # 主循环每一轮轮询都会调用它：先判断是否到了发言时间，再去查群聊样本
+    env = _make_env(tmp_path, db, chatter={"interval_minutes": 5})
+    assert env.service.due(GROUP, TEST_NOW) is True
+    env.service.maybe_start(GROUP, TEST_NOW, [])
+    # 没有样本的检查不算一次发言：仍然到了可以发言的时间
+    assert env.service.due(GROUP, TEST_NOW + 1) is True
+    env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥"))
+    assert env.service.due(GROUP, TEST_NOW + 5 * 60 - 1) is False
+    assert env.service.due(GROUP, TEST_NOW + 5 * 60) is True
+    # 间隔按群计算：另一个群不受影响
+    assert env.service.due("2@chatroom", TEST_NOW) is True
+    # 免打扰时段内不主动发言，也就不做这项检查
+    assert env.service.due(GROUP, _local_ts(23, 30)) is False
+
+
 def test_no_burst_during_quiet_hours(tmp_path, db):
     env = _make_env(tmp_path, db)
     env.clock[0] = _local_ts(23, 30)
@@ -241,6 +257,7 @@ def test_converse_is_skipped_when_quiet_hours_begin_before_sending(tmp_path, db)
 
 def test_chatter_can_be_turned_off(tmp_path, db):
     env = _make_env(tmp_path, db, chatter={"enabled": False})
+    assert env.service.due(GROUP, TEST_NOW) is False
     assert env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥")) is False
     assert env.llm.calls == [] and env.adapter.sent == [] and _statuses(db) == []
     # 关闭后即使留有还没结束的对话窗口，也不再回复

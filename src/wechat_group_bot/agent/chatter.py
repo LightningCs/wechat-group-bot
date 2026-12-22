@@ -73,6 +73,19 @@ class ChatterService:
         self._sender = AnswerService(db, adapter, llm, limit_cfg, self._limiter, clock, sleep)
 
     # ---- 主动发言 ----
+    def due(self, group_id: str, now: float) -> bool:
+        """现在是否该为这个群检查要不要主动发言。
+
+        条件是开关开启、不在免打扰时段，且距上次发言已满 interval_minutes（或还从没发言过）。
+        主循环每一轮轮询都会调用它：不满足时就不必再去查群聊样本。
+        """
+        if not self._cfg.chatter_enabled:
+            return False
+        if self._limiter.in_quiet_hours(now):
+            return False
+        last = self._db.get_setting(_setting_key("last", group_id))
+        return last is None or now - float(last) >= self._cfg.chatter_interval_minutes * 60
+
     def maybe_start(self, group_id: str, now: float, scene_samples: list[dict]) -> bool:
         """到点时为这个群主动发一轮消息，返回这一轮是否至少发出了一条。
 
@@ -81,13 +94,7 @@ class ChatterService:
         qa_log 里堆下大量无用的跳过记录。
         发言时机按调用方传入的 now 判断；对话窗口的截止时间按最后一条消息实际发出的时刻计算。
         """
-        if not self._cfg.chatter_enabled:
-            return False
-        last = self._db.get_setting(_setting_key("last", group_id))
-        if last is not None and now - float(last) < self._cfg.chatter_interval_minutes * 60:
-            return False
-        if self._limiter.in_quiet_hours(now):
-            log.debug("[chatter] skipped group_id=%s reason=quiet", group_id)
+        if not self.due(group_id, now):
             return False
         if not scene_samples:
             log.debug("[chatter] skipped group_id=%s reason=no_samples", group_id)

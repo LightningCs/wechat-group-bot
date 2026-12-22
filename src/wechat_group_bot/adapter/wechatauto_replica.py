@@ -338,19 +338,16 @@ class WechatautoReplicaAdapter:
 
         下载失败只影响这一个附件（问答会退回成只回答文字），所以不向外抛异常。
         也不清空数据库连接缓存：失败的原因通常在附件本身（如微信还没把它下载到本机），与连接是否有效无关。
+        本机没有这份文件（库返回 None）的情况由问答层记录一次日志（attachment_unavailable），这里不再重复记录。
         """
         try:
             # 每次按当前的数据库连接新建下载器：连接失效重连后，缓存的下载器会一直拿着失效的连接
             downloader = _load_media_downloader()(self._ensure(), save_dir=self._media_dir)
-            path = download(downloader)
+            return download(downloader)
         except Exception as exc:
             log.error("[adapter] media_download_failed kind=%s group_id=%s local_id=%s shard=%s error=%s: %s",
                       kind, msg.group_id, msg.local_id, msg.shard, type(exc).__name__, exc)
             return None
-        if path is None:
-            log.info("[adapter] media_unavailable kind=%s group_id=%s local_id=%s shard=%s",
-                     kind, msg.group_id, msg.local_id, msg.shard)
-        return path
 
     def _to_message(self, group_id: str, row: dict) -> NewMessage:
         content = str(row.get("content") or "")

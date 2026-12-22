@@ -366,13 +366,15 @@ def test_media_dir_default_has_a_single_definition():
 
 
 def test_media_download_failure_returns_none(adapter, media, caplog):
-    # 下载失败（库抛出异常）或本机没有这份文件（库返回 None）都不能让问答流程中断：返回 None 并留下带业务键的日志
+    # 下载失败（库抛出异常）不能让问答流程中断：返回 None 并留下带业务键的日志（异常只有接入层看得到）
     media.paths = {("image", 7): RuntimeError("图片密钥不存在")}  # local_id 为 8 的文件没有登记
     with caplog.at_level(logging.INFO, logger="wechat_group_bot.adapter"):
         assert adapter.download_image(msg("", msg_type="图片", local_id=7, shard="message_0")) is None
         assert adapter.download_file(msg("周报.pdf", msg_type="文件", local_id=8)) is None
     assert "[adapter] media_download_failed kind=image group_id=1@chatroom local_id=7 shard=message_0" in caplog.text
     assert "图片密钥不存在" in caplog.text
-    assert "[adapter] media_unavailable kind=file group_id=1@chatroom local_id=8" in caplog.text
+    # 本机没有这份文件（库返回 None）时同样返回 None。这种情况由问答层记录一次 attachment_unavailable，
+    # 接入层不再重复记录同一条日志
+    assert "media_unavailable" not in caplog.text
     # 下载失败的原因在媒体文件本身，与数据库连接是否有效无关：不清空缓存的连接
     assert adapter._db is not None

@@ -318,6 +318,62 @@ def test_attachment_handling_gives_up_after_timeout(tmp_path, db, monkeypatch, c
     assert "[qa] attachment_timeout group_id=1@chatroom sort_seq=3 seconds=0.05" in caplog.text
 
 
+def test_attachments_are_skipped_while_another_attachment_is_still_being_processed(
+        tmp_path, db, monkeypatch, caplog):
+    # 同一时间只处理一条提问的附件：上一条提问的附件还没处理完（下载卡住、已经超时放弃）时，
+    # 新来的提问不再启动第二个附件线程，直接只回答文字。否则卡住的下载会越积越多，每个都占着一个线程
+    monkeypatch.setattr(qa_module, "ATTACHMENT_TIMEOUT_SECONDS", 0.05)
+    release = threading.Event()
+    downloads = []
+
+    class SlowAdapter(FakeAdapter):
+        def download_file(self, message):
+            downloads.append(message.sort_seq)
+            release.wait(5)  # 模拟迟迟不返回的下载
+            return super().download_file(message)
+
+    env = _make_env(tmp_path, db, adapter=SlowAdapter(), llm=FakeLLM("回答一", "回答二", "回答三"),
+                    limit={"min_interval_seconds": [0, 0], "per_group_per_minute": 10})
+    env.adapter.attachments[("1@chatroom", 1)] = _attachment(tmp_path, "说明.txt", "先安装再运行")
+    env.adapter.attachments[("1@chatroom", 3)] = _attachment(tmp_path, "说明2.txt", "第二份说明")
+    env.adapter.attachments[("1@chatroom", 5)] = _attachment(tmp_path, "说明3.txt", "第三份说明")
+    try:
+        # 第一条提问：附件处理超时，只回答文字
+        assert env.service.answer(msg("@小助手 一", seq=2), "一",
+                                  [msg("说明.txt", seq=1, msg_type="文件")], now=TEST_NOW) == ANSWERED
+        with caplog.at_level(logging.INFO, logger="wechat_group_bot.qa"):
+            assert env.service.answer(msg("@小助手 二", seq=4), "二",
+                                      [msg("说明2.txt", seq=3, msg_type="文件")], now=TEST_NOW) == ANSWERED
+        assert "[qa] attachment_busy group_id=1@chatroom sort_seq=4" in caplog.text
+        assert env.llm.calls[1][1][-1] == {"role": "user", "content": "【本次提问】二"}
+    finally:
+        release.set()  # 让后台线程结束
+    # 第二条提问没有再发起下载；上一条提问的附件处理结束后，附件恢复正常处理
+    assert downloads == [1]
+    env.service._attachment_worker.join(5)
+    assert env.service.answer(msg("@小助手 三", seq=6), "三",
+                              [msg("说明3.txt", seq=5, msg_type="文件")], now=TEST_NOW) == ANSWERED
+    assert downloads == [1, 5]
+    assert env.llm.calls[2][1][-1]["content"] == "【本次提问】三\n附件内容（节选）：\n第三份说明"
+
+
+def test_unsupported_or_empty_files_are_logged(tmp_path, db, caplog):
+    # 模型拿不到文件内容时，日志里要能看出原因：文件类型不支持（如程序、压缩包），还是支持的类型但没有提取出文字。
+    # 放宽每分钟上限：两次提问先后各得到一次回答
+    env = _make_env(tmp_path, db, llm=FakeLLM("回答一", "回答二"),
+                    limit={"min_interval_seconds": [0, 0], "per_group_per_minute": 10})
+    env.adapter.attachments[("1@chatroom", 1)] = _attachment(tmp_path, "安装包.exe", b"MZ fake executable")
+    env.adapter.attachments[("1@chatroom", 2)] = _attachment(tmp_path, "空白.txt", "")
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.qa"):
+        for seq, name in ((1, "安装包.exe"), (2, "空白.txt")):
+            assert env.service.answer(msg(f"@小助手 问{seq}", seq=seq + 10), f"问{seq}",
+                                      [msg(name, seq=seq, msg_type="文件")], now=TEST_NOW) == ANSWERED
+    assert "[qa] attachment_unsupported_format kind=file group_id=1@chatroom sort_seq=1" in caplog.text
+    assert "[qa] attachment_empty kind=file group_id=1@chatroom sort_seq=2" in caplog.text
+    # 两种情况下都只回答文字
+    assert [call[1][-1]["content"] for call in env.llm.calls] == ["【本次提问】问1", "【本次提问】问2"]
+
+
 # ---- 带图片的请求失败时的回退 ----
 
 class ImageRejectingLLM(FakeLLM):

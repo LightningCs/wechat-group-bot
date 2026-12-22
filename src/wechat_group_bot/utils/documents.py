@@ -9,6 +9,8 @@ from pathlib import Path
 from pypdf import PdfReader
 
 TEXT_SUFFIXES = (".txt", ".md", ".csv", ".json")
+# 能提取文字的全部文件类型。问答层据此区分「类型不支持」与「支持的类型但没有提取出内容」两种情况
+SUPPORTED_SUFFIXES = TEXT_SUFFIXES + (".pdf", ".docx")
 # docx 的正文在压缩包里的位置
 DOCX_DOCUMENT_XML = "word/document.xml"
 # 只读取 docx 正文 XML 的开头部分：附件来自群成员，压缩包里可能藏着解压后极大的文件，

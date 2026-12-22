@@ -16,7 +16,7 @@ from wechat_group_bot.core.ratelimit import RateLimiter
 from wechat_group_bot.core.trigger import is_stale
 from wechat_group_bot.models import FILE_MSG, IMAGE_MSG, NewMessage
 from wechat_group_bot.storage.db import Database
-from wechat_group_bot.utils.documents import extract_text
+from wechat_group_bot.utils.documents import SUPPORTED_SUFFIXES, extract_text
 from wechat_group_bot.utils.images import encode_image
 from wechat_group_bot.utils.text import split_text
 
@@ -69,6 +69,8 @@ class AnswerService:
         self._limiter = limiter
         self._clock = clock
         self._sleep = sleep
+        # 最近一次附件处理线程。主循环是单线程的，只在处理提问时读写，用来保证同一时间只有一个附件线程在运行
+        self._attachment_worker: threading.Thread | None = None
 
     # ---- 问答 ----
     def answer(self, msg: NewMessage, question: str, context: list[NewMessage], now: float) -> str:
@@ -144,6 +146,8 @@ class AnswerService:
 
         附件处理在后台线程里进行，最多等待 ATTACHMENT_TIMEOUT_SECONDS 秒。超时就不再等：
         这段时间里已经准备好的附件照常带上，其余的放弃，照常只回答文字问题。
+        同一时间只处理一条提问的附件：上一条提问的附件线程还没结束时（下载卡住，或已经超时放弃），
+        这一条不再启动新的线程，直接只回答文字——否则卡住的下载会越积越多，每个都占着一个线程。
         """
         image_msg, file_msg = _nearest_attachments(
             msg, context, self._cfg.attachment_lookback_messages, self._cfg.attachment_max_age_minutes)
@@ -169,8 +173,12 @@ class AnswerService:
 
         if image_msg is None and file_msg is None:
             return None, ""
+        if self._attachment_worker is not None and self._attachment_worker.is_alive():
+            log.info("[qa] attachment_busy group_id=%s sort_seq=%s", msg.group_id, msg.sort_seq)
+            return None, ""
         # 守护线程：下载卡住时线程无法强行终止，只能让它在后台自然结束（结果不再采用），也不能拖住进程退出
         worker = threading.Thread(target=work, name="attachment", daemon=True)
+        self._attachment_worker = worker
         worker.start()
         worker.join(ATTACHMENT_TIMEOUT_SECONDS)
         if worker.is_alive():
@@ -207,11 +215,20 @@ class AnswerService:
         return f"data:image/jpeg;base64,{base64.b64encode(data).decode()}"
 
     def _file_text(self, media: NewMessage) -> str | None:
-        """把文件消息下载下来并提取开头的文本；下载不到或提取不出内容时返回 None。"""
+        """把文件消息下载下来并提取开头的文本；下载不到、类型不支持或提取不出内容时返回 None。"""
         path = self._download("file", media, self._adapter.download_file)
         if path is None:
             return None
-        return extract_text(path, self._cfg.attachment_max_chars).strip() or None
+        text = extract_text(path, self._cfg.attachment_max_chars).strip()
+        if not text:
+            # 模型拿不到文件内容时，日志里要能分清是哪一种原因：文件类型不支持（如程序、压缩包），
+            # 还是支持的类型但没有提取出文字（如扫描版 PDF、空文件）
+            reason = ("attachment_empty" if Path(path).suffix.lower() in SUPPORTED_SUFFIXES
+                      else "attachment_unsupported_format")
+            log.info("[qa] %s kind=file group_id=%s sort_seq=%s path=%s",
+                     reason, media.group_id, media.sort_seq, path)
+            return None
+        return text
 
     # ---- 关键词（llm 类型规则）----
     def generate_keyword_reply(self, msg: NewMessage, rule: KeywordRule, now: float) -> str | None:

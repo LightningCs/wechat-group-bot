@@ -29,6 +29,10 @@ uv run python -m wechat_group_bot run --config config.yaml      # 启动，Ctrl+
 
 日志同时输出到控制台和 `logs/bot.log`。
 
+## 消息处理
+
+新消息由一个后台监听线程负责发现：它只读取微信数据库，每隔 `poll.interval_seconds`（默认 1 秒）检查一次各个白名单群，发现的新消息排队交给主线程逐条处理。因此智能体生成回复、等待发送间隔、发送消息期间，群里的新消息照常被发现，不会因为正在回复而漏看。等待处理的消息最多积压 200 条，超出时丢弃最旧的并记录日志（`[listener] queue_overflow`）；每个群每次最多读取 `poll.batch_size`（默认 30）条新消息，没读完的留到下一次检查。
+
 ## 关键词规则示例
 
 ```yaml

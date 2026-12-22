@@ -437,7 +437,8 @@ def load_config(path: str | Path) -> Config:
         min_interval_seconds=(lo, hi),
         quiet_start_minute=start,
         quiet_end_minute=end,
-        poll_interval_seconds=int(_get_opt(raw, ("poll", "interval_seconds"), 3)),
+        # 新消息由后台监听线程发现，它只读取微信数据库、开销小：默认每秒检查一次
+        poll_interval_seconds=int(_get_opt(raw, ("poll", "interval_seconds"), 1)),
         poll_batch_size=int(_get_opt(raw, ("poll", "batch_size"), 30)),
         storage_path=str(_get_opt(raw, ("storage", "path"), "data/bot.db")),
         media_dir=media_dir,

@@ -75,6 +75,12 @@ limit:
   per_group_per_minute: 1
   min_interval_seconds: [20, 60]
   quiet_hours: "23:00-08:00"
+# 新消息由后台监听线程负责发现：它只读取微信数据库，每隔 interval_seconds 秒检查一次各个白名单群，
+# 发现的新消息排队交给主线程逐条处理。主线程生成回复、等待发送间隔、发送消息期间，新消息照常被发现。
+# 等待处理的消息最多积压 200 条，超出时丢弃最旧的，并在日志里记录 [listener] queue_overflow
+poll:
+  interval_seconds: 1             # 监听线程检查新消息的间隔（秒）；也是主动发言、风格进化、表情包扫描等周期性检查的最小间隔
+  batch_size: 30                  # 每个群每次最多读取多少条新消息，没读完的留到下一次检查
 storage:
   path: "data/bot.db"
   media_dir: "data/media"         # 提问附带的图片、文件下载到这里

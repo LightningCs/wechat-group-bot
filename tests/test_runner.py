@@ -1,6 +1,11 @@
 import logging
+import queue
+import threading
+import _thread
 from datetime import datetime
 from types import SimpleNamespace
+
+import pytest
 
 from tests.helpers import TEST_NOW, FakeLLM, index_stickers, msg, png_bytes, write_config
 from wechat_group_bot.adapter.fake import FakeAdapter
@@ -10,7 +15,7 @@ from wechat_group_bot.agent.qa import AnswerService
 from wechat_group_bot.agent.stickers import StickerLibrary
 from wechat_group_bot.agent.welcome import WelcomeService
 from wechat_group_bot.core.ratelimit import RateLimiter
-from wechat_group_bot.runner import Runner
+from wechat_group_bot.runner import MessageListener, Runner
 
 KEYWORD_RULES = [
     {"id": "r1", "match": {"type": "contains", "pattern": "故障"}, "groups": ["all"],
@@ -58,7 +63,7 @@ def make_env(tmp_path, db, keywords=KEYWORD_RULES, adapter=None, with_welcome=Fa
     chatter = (ChatterService(db, adapter, llm, cfg, clock=lambda: clock[0], sleep=lambda s: None,
                               stickers=stickers)
                if with_chatter else None)
-    runner = Runner(cfg, db, adapter, qa, evolver, limiter, clock=lambda: clock[0], sleep=lambda s: None,
+    runner = Runner(cfg, db, adapter, qa, evolver, limiter, clock=lambda: clock[0],
                     welcome=welcome, chatter=chatter, stickers=stickers)
     return SimpleNamespace(cfg=cfg, clock=clock, adapter=adapter, llm=llm, qa=qa, welcome=welcome,
                            chatter=chatter, stickers=stickers,
@@ -696,3 +701,229 @@ def test_sticker_scan_errors_do_not_stop_the_main_loop(tmp_path, db, caplog):
     env.adapter.add(msg("@小助手 再问", seq=2))
     env.clock[0] += 61
     assert env.runner.tick() == 1 and len(env.adapter.sent) == 2
+
+
+# ---- 独立的监听线程 ----
+
+class _FailingReadAdapter(FakeAdapter):
+    """failing 为 True 时 messages_after 一律抛异常；第一次失败之后置位 failed_once，供测试等待。"""
+
+    def __init__(self):
+        super().__init__()
+        self.failing = True
+        self.failed_once = threading.Event()
+
+    def messages_after(self, group_id, after_sort_seq, limit):
+        if self.failing:
+            self.failed_once.set()
+            raise RuntimeError("数据库已关闭")
+        return super().messages_after(group_id, after_sort_seq, limit)
+
+
+def _drain(inbox):
+    """取出队列里现有的全部消息，不等待。"""
+    items = []
+    while True:
+        try:
+            items.append(inbox.get_nowait())
+        except queue.Empty:
+            return items
+
+
+def _live_listener_threads():
+    return [t for t in threading.enumerate() if t.name == "message-listener" and t.is_alive()]
+
+
+@pytest.fixture
+def interrupt_on_hang():
+    """常驻主循环的测试靠主循环内部抛出的 KeyboardInterrupt 结束；主循环没有按预期结束时，
+    5 秒后由这里模拟一次 Ctrl+C，让测试以断言失败收场，而不是一直卡住。"""
+    timer = threading.Timer(5, _thread.interrupt_main)
+    timer.daemon = True
+    timer.start()
+    yield
+    timer.cancel()
+
+
+def test_listener_enqueues_new_messages_in_order_without_duplicates():
+    # 监听线程只把「已见位置」之后的消息入队：位置之前的（启动时游标所在的及更早的消息）不再处理；
+    # 之后的消息按先后顺序入队，同一条消息只入队一次
+    adapter = FakeAdapter()
+    inbox = queue.Queue(maxsize=200)
+    listener = MessageListener(("1@chatroom",), adapter, inbox, batch_size=30, interval_seconds=60,
+                               seen={"1@chatroom": 2})
+    adapter.add(msg("新二", seq=4), msg("旧一", seq=1), msg("新一", seq=3), msg("旧二", seq=2))
+    listener.poll_once()
+    assert [m.sort_seq for m in _drain(inbox)] == [3, 4]
+    listener.poll_once()
+    assert _drain(inbox) == []
+    adapter.add(msg("新三", seq=5))
+    listener.poll_once()
+    assert [m.sort_seq for m in _drain(inbox)] == [5]
+
+
+def test_listener_reads_each_group_from_its_own_position_up_to_the_batch_size():
+    # 每个群按自己的「已见位置」读取，每次最多读 batch_size 条：没读完的留到下一次检查，不会遗漏
+    adapter = FakeAdapter()
+    inbox = queue.Queue(maxsize=200)
+    listener = MessageListener(("1@chatroom", "2@chatroom"), adapter, inbox, batch_size=2,
+                               interval_seconds=60, seen={"1@chatroom": 0, "2@chatroom": 10})
+    adapter.add(msg("一", seq=1), msg("二", seq=2), msg("三", seq=3),
+                msg("甲", seq=11, group="2@chatroom"), msg("乙", seq=12, group="2@chatroom"))
+    listener.poll_once()
+    assert [(m.group_id, m.sort_seq) for m in _drain(inbox)] == [
+        ("1@chatroom", 1), ("1@chatroom", 2), ("2@chatroom", 11), ("2@chatroom", 12)]
+    listener.poll_once()
+    assert [(m.group_id, m.sort_seq) for m in _drain(inbox)] == [("1@chatroom", 3)]
+
+
+def test_listener_drops_the_oldest_message_when_the_queue_is_full(caplog):
+    # 队列满说明主线程处理不过来（每条回复都要等模型和发送间隔）：丢弃最旧的消息给新消息腾位置，
+    # 并记下丢弃的是哪一条。被丢弃的消息不会再入队——监听线程的「已见位置」已经越过它
+    adapter = FakeAdapter()
+    inbox = queue.Queue(maxsize=3)
+    listener = MessageListener(("1@chatroom",), adapter, inbox, batch_size=30, interval_seconds=60,
+                               seen={"1@chatroom": 0})
+    adapter.add(*(msg(f"消息{seq}", seq=seq) for seq in range(1, 6)))
+    with caplog.at_level(logging.WARNING, logger="wechat_group_bot.runner"):
+        listener.poll_once()
+    assert [m.sort_seq for m in _drain(inbox)] == [3, 4, 5]
+    assert ("[listener] queue_overflow dropped_group_id=1@chatroom dropped_sort_seq=1 "
+            "group_id=1@chatroom sort_seq=4") in caplog.text
+    assert "dropped_sort_seq=2 group_id=1@chatroom sort_seq=5" in caplog.text
+    listener.poll_once()
+    assert _drain(inbox) == []
+
+
+def test_listener_thread_survives_a_failing_read(caplog):
+    # 读取新消息出错（如微信数据库暂时不可读）只记录这一轮，监听线程不退出：恢复后读到的消息照常入队
+    adapter = _FailingReadAdapter()
+    inbox = queue.Queue(maxsize=200)
+    listener = MessageListener(("1@chatroom",), adapter, inbox, batch_size=30, interval_seconds=0.01,
+                               seen={"1@chatroom": 0})
+    listener.start()
+    try:
+        with caplog.at_level(logging.ERROR, logger="wechat_group_bot.runner"):
+            assert adapter.failed_once.wait(timeout=5)
+            adapter.failing = False
+            adapter.add(msg("恢复之后读到的消息", seq=1))
+            assert inbox.get(timeout=5).sort_seq == 1
+    finally:
+        listener.stop()
+    assert "[listener] poll_failed group_id=1@chatroom" in caplog.text
+    assert "数据库已关闭" in caplog.text
+
+
+def test_stop_event_ends_the_listener_thread_without_waiting_for_the_next_poll():
+    adapter = FakeAdapter()
+    inbox = queue.Queue(maxsize=200)
+    # 轮询间隔很长：停止要能立刻打断两轮检查之间的等待，而不是等下一次检查
+    listener = MessageListener(("1@chatroom",), adapter, inbox, batch_size=30, interval_seconds=60,
+                               seen={"1@chatroom": 0})
+    listener.start()
+    try:
+        # 守护线程：主线程退出时不会被还没结束的监听线程卡住
+        assert _live_listener_threads()[0].daemon
+        assert listener.stop()
+    finally:
+        listener.stop()
+    # 线程已经结束：之后来的消息不会再入队
+    adapter.add(msg("停止之后才来的消息", seq=1))
+    assert _drain(inbox) == []
+
+
+# ---- 常驻模式：监听线程发现消息，主线程处理 ----
+
+def _stop_at_periodic_check(env, count):
+    """让常驻主循环在第 count 次周期性检查时结束（相当于此时按下 Ctrl+C）；返回记录每次检查时刻的列表。"""
+    times = []
+
+    def should_run(now):
+        times.append(now)
+        if len(times) == count:
+            raise KeyboardInterrupt
+        return False, ""
+
+    env.evolver.should_run = should_run
+    return times
+
+
+def _answer_then_ctrl_c(env):
+    """让问答服务照常回答，回答发出之后抛出 KeyboardInterrupt（相当于这时按下 Ctrl+C）。"""
+    answer = env.qa.answer
+
+    def answer_then_ctrl_c(*args, **kwargs):
+        answer(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    env.qa.answer = answer_then_ctrl_c
+
+
+def test_run_forever_processes_enqueued_messages_and_stops_the_listener_on_keyboard_interrupt(
+        tmp_path, db, interrupt_on_hang):
+    # 常驻模式：监听线程以启动时的游标为起点，只把游标之后的新消息交给主线程，主线程处理之前先推进游标；
+    # Ctrl+C（这里是回复刚发出时到来）让主循环退出时，监听线程随之停止
+    env = make_env(tmp_path, db)
+    db.set_cursor("1@chatroom", 2, TEST_NOW)  # 上次运行停在第 2 条
+    env.adapter.add(msg("历史消息一", seq=1), msg("历史消息二", seq=2), msg("@小助手 你好", seq=3))
+    _answer_then_ctrl_c(env)
+    with pytest.raises(KeyboardInterrupt):
+        env.runner.run_forever()
+    assert env.adapter.sent == [("1@chatroom", "回答")]
+    assert db.get_cursor("1@chatroom") == 3
+    # 游标之前的历史消息没有被处理（连群聊样本也没有写）
+    assert db.count_chat_samples_since(0) == 0
+    assert _live_listener_threads() == []
+
+
+def test_periodic_checks_are_not_postponed_while_a_reply_takes_longer_than_the_interval(
+        tmp_path, db, interrupt_on_hang):
+    # 主线程处理一条回复可能要几十秒（等模型、等发送间隔），期间主动发言、风格进化、表情包扫描的检查
+    # 不能一直被推迟：启动时检查一次，之后每处理完一条耗时超过一个轮询间隔的消息就再检查一次
+    env = make_env(tmp_path, db, poll={"interval_seconds": 1})
+    db.set_cursor("1@chatroom", 0, TEST_NOW)  # 重启后从第一条开始处理
+    times = _stop_at_periodic_check(env, count=2)
+    answer = env.qa.answer
+
+    def slow_answer(*args, **kwargs):
+        env.clock[0] += 30  # 生成并发送这条回复用了 30 秒
+        return answer(*args, **kwargs)
+
+    env.qa.answer = slow_answer
+    env.adapter.add(msg("@小助手 你好", seq=1))
+    with pytest.raises(KeyboardInterrupt):
+        env.runner.run_forever()
+    assert env.adapter.sent == [("1@chatroom", "回答")]
+    assert times == [TEST_NOW, TEST_NOW + 30]
+
+
+def test_periodic_checks_run_while_no_messages_arrive(tmp_path, db, interrupt_on_hang):
+    # 群里一直没有新消息：主线程每等满一个轮询间隔（这里设为 1 秒）就做一次周期性检查
+    env = make_env(tmp_path, db, poll={"interval_seconds": 1})
+    times = _stop_at_periodic_check(env, count=2)
+    with pytest.raises(KeyboardInterrupt):
+        env.runner.run_forever()
+    assert times == [TEST_NOW, TEST_NOW]
+
+
+def test_a_failure_to_advance_the_cursor_does_not_stop_the_main_loop(tmp_path, db, caplog, interrupt_on_hang):
+    # 游标写不进去（如本项目的数据库出故障）时，这一条消息不处理，记录完整堆栈后主循环继续，
+    # 后面的消息照常处理
+    env = make_env(tmp_path, db)
+    db.set_cursor("1@chatroom", 0, TEST_NOW)
+    env.adapter.add(msg("普通消息", seq=1), msg("@小助手 你好", seq=2))
+    set_cursor = db.set_cursor
+
+    def fail_for_the_first_message(group_id, sort_seq, now):
+        if sort_seq == 1:
+            raise RuntimeError("数据库只读")
+        set_cursor(group_id, sort_seq, now)
+
+    db.set_cursor = fail_for_the_first_message
+    _answer_then_ctrl_c(env)
+    with caplog.at_level(logging.ERROR, logger="wechat_group_bot.runner"):
+        with pytest.raises(KeyboardInterrupt):
+            env.runner.run_forever()
+    assert "[runner] tick_failed" in caplog.text and "数据库只读" in caplog.text
+    assert db.count_chat_samples_since(0) == 0  # 游标没能推进的那条消息没有被处理
+    assert env.adapter.sent == [("1@chatroom", "回答")] and db.get_cursor("1@chatroom") == 2

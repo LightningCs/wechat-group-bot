@@ -94,6 +94,7 @@ def cmd_run(args) -> int:
         Runner(cfg, db, adapter, qa, evolver, limiter, welcome=welcome, chatter=chatter,
                stickers=stickers).run_forever()
     except KeyboardInterrupt:
+        # run_forever 收到 Ctrl+C 后已经先停止了监听线程；监听线程不访问数据库，所以这里关闭数据库是安全的
         log.info("[cli] stopped")
     finally:
         db.close()

@@ -30,6 +30,11 @@ def test_load_minimal_config_fills_defaults(tmp_path):
     assert cfg.min_interval_seconds == (20, 60)
 
 
+def test_poll_interval_defaults_to_one_second(tmp_path):
+    # 新消息由后台监听线程发现，它只读取微信数据库、开销小：默认每秒检查一次
+    assert load_config(_write(tmp_path, _base())).poll_interval_seconds == 1
+
+
 def test_nickname_can_be_overridden_per_group(tmp_path):
     data = _base()
     data["bot"]["nicknames_by_group"] = {"123@chatroom": "群里的名字"}

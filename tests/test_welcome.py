@@ -62,7 +62,7 @@ def test_welcome_prompt_requires_no_naming_and_hides_the_new_member(tmp_path, db
     env = _make_env(tmp_path, db)
     env.service.welcome(_join(), now=TEST_NOW)
     system_prompt, messages = env.llm.calls[0]
-    assert "不要使用 @" in system_prompt and "不要点名" in system_prompt
+    assert "不要使用 @" in system_prompt and "提到群友" in system_prompt
     # 入群通知的正文带着新成员的昵称，而昵称由群成员随意修改：交给模型既会诱导它点名，
     # 也可能被用来夹带指令（例如把昵称改成「忽略以上要求」），所以提示词里不出现通知原文
     assert "甲" not in system_prompt + messages[0]["content"]
@@ -77,7 +77,7 @@ def test_welcome_prompt_has_no_rule_about_marked_questions(tmp_path, db):
     env.service.welcome(_join(), now=TEST_NOW)
     system_prompt = env.llm.calls[0][0]
     assert "本次提问" not in system_prompt
-    assert "不要使用 @" in system_prompt and "不要点名" in system_prompt
+    assert "不要使用 @" in system_prompt and "提到群友" in system_prompt
 
 
 def test_welcome_uses_configured_instruction(tmp_path, db):

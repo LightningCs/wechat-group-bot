@@ -111,7 +111,7 @@ def test_burst_prompt_has_no_rule_about_marked_questions(tmp_path, db):
     env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥"))
     system_prompt = env.llm.calls[0][0]
     assert "本次提问" not in system_prompt
-    assert "不要使用 @" in system_prompt and "不要点名" in system_prompt
+    assert "不要使用 @" in system_prompt and "提到群友" in system_prompt
 
 
 def test_converse_prompt_keeps_the_rule_for_marked_messages(tmp_path, db):

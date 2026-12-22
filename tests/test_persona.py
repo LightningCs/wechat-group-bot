@@ -36,7 +36,7 @@ def test_render_system_prompt_accepts_other_rules():
     # 但「不要 @、不要点名」对发给群里的每类消息都适用
     prompt = render_system_prompt("你是小助手", StyleProfile(), rules=RULES_WITHOUT_QUESTION_MARK)
     assert "只回答标记为「本次提问」" not in prompt and "本次提问" not in prompt
-    assert "不要使用 @" in prompt and "不要点名" in prompt
+    assert "不要使用 @" in prompt and "提到群友" in prompt
     assert "严格遵守以上人设" in prompt and "默认风格" in prompt
 
 

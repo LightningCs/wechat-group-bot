@@ -61,6 +61,13 @@ def test_mention_asker_prefix_only_when_enabled(tmp_path, db):
     assert adapter.sent == [("1@chatroom", "@甲 这是回答")]
 
 
+def test_model_written_mentions_are_stripped_from_replies(env):
+    # 模型模仿上下文格式在回复开头写了「@某人」：发送前去掉，问答回复里不带 @
+    env.llm.replies = ["@甲 这是回答"]
+    assert env.service.answer(msg("@小助手 你好"), "你好", [], now=TEST_NOW) == ANSWERED
+    assert env.adapter.sent == [("1@chatroom", "这是回答")]
+
+
 def test_stale_question_is_not_answered(env):
     stale = msg("@小助手 你好", msg_time=TEST_NOW - 900)
     assert env.service.answer(stale, "你好", [], now=TEST_NOW) == SKIPPED_STALE

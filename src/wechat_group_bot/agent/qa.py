@@ -18,7 +18,7 @@ from wechat_group_bot.models import FILE_MSG, IMAGE_MSG, NewMessage
 from wechat_group_bot.storage.db import Database
 from wechat_group_bot.utils.documents import SUPPORTED_SUFFIXES, extract_text
 from wechat_group_bot.utils.images import encode_image
-from wechat_group_bot.utils.text import split_text
+from wechat_group_bot.utils.text import split_text, strip_leading_mentions
 
 log = logging.getLogger("wechat_group_bot.qa")
 
@@ -98,7 +98,8 @@ class AnswerService:
             log.error("[qa] llm_empty_reply group_id=%s sort_seq=%s", msg.group_id, msg.sort_seq)
             return self._record(msg, question, "", version, LLM_FAILED)
 
-        reply = reply[: self._cfg.max_reply_chars]
+        # 模型偶尔会模仿上下文的格式在回复开头写「@某人」：问答回复同样不带 @，只保留内容
+        reply = strip_leading_mentions(reply)[: self._cfg.max_reply_chars]
         text = f"@{msg.sender_name} {reply}" if self._cfg.mention_asker and msg.sender_name else reply
         send_status = self.send_reply(msg.group_id, text)
         if send_status != "sent":
@@ -245,7 +246,7 @@ class AnswerService:
         except Exception as exc:
             log.error("[qa] keyword_llm_failed group_id=%s rule_id=%s error=%s", msg.group_id, rule.id, exc)
             return None
-        return reply[: self._cfg.max_reply_chars] or None
+        return strip_leading_mentions(reply)[: self._cfg.max_reply_chars] or None
 
     # ---- 统一的发送过程（问答、关键词回复、新成员欢迎共用）----
     def send_reply(self, group_id: str, text: str) -> str:

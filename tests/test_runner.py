@@ -232,9 +232,10 @@ def test_failing_group_does_not_block_other_groups(tmp_path, db, caplog):
 
 # ---- 新成员欢迎 ----
 
-def _join_notice(seq, group="1@chatroom"):
+def _join_notice(seq, group="1@chatroom", msg_time=TEST_NOW - 10):
     """一条入群通知：系统消息，没有发送者，正文里带有「加入了群聊」。"""
-    return msg('"甲"邀请"乙"加入了群聊', seq=seq, group=group, is_system=True, sender="", name="")
+    return msg('"甲"邀请"乙"加入了群聊', seq=seq, group=group, is_system=True, sender="", name="",
+               msg_time=msg_time)
 
 
 def test_join_notice_is_welcomed_when_welcome_service_is_wired(tmp_path, db):
@@ -248,6 +249,16 @@ def test_join_notice_is_welcomed_when_welcome_service_is_wired(tmp_path, db):
     assert db.count_chat_samples_since(0) == 1
     assert db.count_answered_qa_since(0) == 0
     assert [row[0] for row in db._conn.execute("SELECT status FROM qa_log")] == ["welcome_sent"]
+
+
+def test_stale_join_notice_is_not_welcomed(tmp_path, db):
+    # 停机期间积压的入群通知在重启后不再补发欢迎
+    env = make_env(tmp_path, db, with_welcome=True)
+    env.runner.startup()
+    env.adapter.add(_join_notice(seq=1, msg_time=TEST_NOW - 900))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == []
+    assert db._conn.execute("SELECT COUNT(*) FROM qa_log").fetchone()[0] == 0
 
 
 def test_join_notice_is_ignored_without_welcome_service(tmp_path, db):

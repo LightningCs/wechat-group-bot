@@ -103,7 +103,12 @@ class Runner:
         elif decision.kind == "welcome":
             # 没有接入欢迎服务（welcome 为 None）时，入群通知和其他系统消息一样只推进游标
             if self._welcome is not None:
-                self._welcome.welcome(message, now)
+                if is_stale(message, now, self._cfg.max_question_age_minutes):
+                    # 停机期间积压的入群通知不再补发欢迎：迟到的欢迎没有意义，还会打扰群成员
+                    log.info("[runner] welcome_stale group_id=%s sort_seq=%s",
+                             message.group_id, message.sort_seq)
+                else:
+                    self._welcome.welcome(message, now)
         elif decision.kind == "sample":
             self._db.add_chat_sample(message.group_id, self._alias(message.sender_id),
                                      message.text, message.msg_time, now)

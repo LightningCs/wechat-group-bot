@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Callable
 
 from wechat_group_bot.config import DEFAULT_MEDIA_DIR
-from wechat_group_bot.models import (FILE_MSG, IMAGE_MSG, SYSTEM_MSG, TEXT_MSG, GroupInfo, NewMessage,
+from wechat_group_bot.models import (FILE_MSG, IMAGE_MSG, STICKER_MSG, SYSTEM_MSG, TEXT_MSG, GroupInfo, NewMessage,
                                      SendResult)
 
 log = logging.getLogger("wechat_group_bot.adapter")
@@ -26,6 +28,15 @@ _DOCTYPE_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)", re.IGNORECASE)
 
 # 批次上限切在一组重复 sort_seq 中间时，重新取整组所用的大上限
 TIE_OVERFETCH = 5000
+# 库的 send_image 只把这些后缀当作图片粘贴进输入框，其他文件发不成图片消息
+_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"})
+# 微信消息列表里表情包消息行的名称；库的 EmojiMessage.capture 也是按它查找消息行的
+_STICKER_ROW_NAME = "动画表情"
+_STICKER_ROW_CLASS = "mmui::ChatBubbleItemView"
+# 截图表情包时：打开会话后等消息列表渲染稳定的秒数，以及在可视区找不到表情时最多向历史翻多少屏。
+# 表情只在它仍是最新消息时才截得到，所以不翻太多屏（数值与库的 EmojiMessage.capture 相同）
+_STICKER_SETTLE_SECONDS = 0.6
+_STICKER_MAX_SCROLLS = 8
 
 
 def _load_quick_send() -> Callable[[str, str], object]:
@@ -81,15 +92,18 @@ def _file_appmsg_title(text: str) -> str | None:
 
 
 def _classify(row_type: str, text: str) -> tuple[str, str]:
-    """把库给出的消息类型归一成四类，返回 (类别, 正文)。
+    """把库给出的消息类型归一成几类，返回 (类别, 正文)。
 
     图片与文件不再是系统消息：提问时要在上下文里找到它们，把附件交给模型。
     图片正文只是库生成的占位符，没有含义，置空；文件的正文只保留文件名。
+    表情包的内容加密存放，正文（旧版是一段 XML，新版常为空）没有可读内容，同样置空。
     """
     if row_type == TEXT_MSG:
         return TEXT_MSG, text
     if row_type == IMAGE_MSG:
         return IMAGE_MSG, ""
+    if row_type == STICKER_MSG:
+        return STICKER_MSG, ""
     if row_type == FILE_MSG:
         return FILE_MSG, _file_appmsg_title(text) or ""
     if row_type == APP_MSG_TYPE:
@@ -111,16 +125,25 @@ def _extract_account_wxid(pid: int) -> str:
     return str(info[2]) if info else ""
 
 
+def _is_sticker_row(class_name: str, name: str) -> bool:
+    """UIA 消息列表里的一行是不是表情包消息：名称为「动画表情」（与库的 EmojiMessage.capture 的判据一致）。"""
+    return name == _STICKER_ROW_NAME or (class_name == _STICKER_ROW_CLASS and f"[{_STICKER_ROW_NAME}" in name)
+
+
 class WechatautoReplicaAdapter:
-    def __init__(self, account: str | None = None, media_dir: str = DEFAULT_MEDIA_DIR):
+    def __init__(self, account: str | None = None, media_dir: str = DEFAULT_MEDIA_DIR,
+                 recognize_received: bool = False):
         self._account = account
         # 下载的图片、文件存放在这里（来自配置 storage.media_dir）
         self._media_dir = media_dir
+        # 识别群成员发来的表情包（来自配置 stickers.recognize_received）：要操作微信窗口截图，实验性功能，默认关闭
+        self._recognize_received = recognize_received
         self._db = None
         self._self_id = ""
         self._names: dict[str, str] = {}
         self._quick_send: Callable[[str, str], object] | None = None
-        self._gui_factory: Callable[[int], object] | None = None
+        # 构造 WeChatGUI 的函数（测试时替换成替身）：参数是主窗口句柄，None 表示由库自己选择窗口
+        self._gui_factory: Callable[[int | None], object] | None = None
 
     # ---- WeChatAdapter 接口 ----
     def list_groups(self) -> list[GroupInfo]:
@@ -168,17 +191,76 @@ class WechatautoReplicaAdapter:
         except Exception as exc:
             log.error("[adapter] send_failed group_id=%s error=%s: %s", group_id, type(exc).__name__, exc)
             return SendResult(False, f"{type(exc).__name__}: {exc}")
-        if isinstance(response, bool):
-            ok = response
-        else:
-            ok = bool(getattr(response, "is_success", getattr(response, "success", True)))
-        if not ok:
-            log.error("[adapter] send_failed group_id=%s response=%s", group_id, response)
-        # 库的返回值是 dict 子类：失败原因在 message 键里，没有时退回整个返回值
-        detail = getattr(response, "message", None)
-        if detail is None and isinstance(response, dict):
-            detail = response.get("message")
-        return SendResult(ok, "" if ok else str(detail or response))
+        return self._send_result(response, group_id, "send_failed")
+
+    def send_image(self, group_id: str, path: str) -> SendResult:
+        """把本地图片发到群里（表情包以图片消息发出）；失败原因在 error 里。
+
+        文件不存在或不是图片时不调用库：库只认几种图片后缀，其他文件粘贴进输入框也发不成图片消息。
+        """
+        image = Path(path)
+        if not image.is_file():
+            log.warning("[adapter] image_file_missing group_id=%s path=%s", group_id, path)
+            return SendResult(False, f"图片文件不存在：{path}")
+        if image.suffix.lower() not in _IMAGE_SUFFIXES:
+            log.warning("[adapter] image_not_an_image group_id=%s path=%s", group_id, path)
+            return SendResult(False, f"不是图片文件：{path}")
+        try:
+            target = self._group_name(group_id)
+            response = self._gui().send_image(path, target)
+        except DuplicateGroupNameError as exc:
+            # 与发送文字一样：群名重复时无法保证打开的是目标群，不发送
+            return SendResult(False, str(exc))
+        except Exception as exc:
+            log.error("[adapter] image_send_failed group_id=%s error=%s: %s", group_id, type(exc).__name__, exc)
+            return SendResult(False, f"{type(exc).__name__}: {exc}")
+        return self._send_result(response, group_id, "image_send_failed")
+
+    def capture_sticker(self, group_id: str) -> str | None:
+        """对该群聊天窗口里最新的一条表情包消息截图，返回 PNG 文件路径（实验性）；取不到时返回 None。
+
+        微信 4.x 把表情包内容加密存放，无法从数据库取出表情文件，只能对屏幕上显示的那条消息截图，
+        做法与库的 EmojiMessage.capture 相同：打开群会话 → 用 UIA 引擎找到最新一条「动画表情」消息行 →
+        按它的屏幕矩形截图，保存到 media_dir。所以只有该表情仍是这个群的最新消息时才截得到它。
+        每一步失败都返回 None 并记录原因（问答层据此照常只回答文字）；stickers.recognize_received 关闭时直接返回 None。
+        """
+        if not self._recognize_received:
+            return None
+        try:
+            target = self._group_name(group_id)
+            gui = self._gui()
+            uia = gui._get_uia()
+            if uia is None or not uia.ensure_window():
+                raise RuntimeError("UIA 不可用，无法定位表情消息")
+            if uia.current_chat() != target and not uia.open_chat(target):
+                raise RuntimeError(f"无法打开会话：{target}")
+            time.sleep(_STICKER_SETTLE_SECONDS)
+            try:
+                found = uia.find_in_message_list(_is_sticker_row, match_last=True, max_scrolls=_STICKER_MAX_SCROLLS)
+            finally:
+                try:
+                    # 查找途中列表可能被翻到历史区：不管找没找到都滚回底部，否则之后发出去的消息用户看不到
+                    uia.scroll_message_list_to_bottom()
+                except Exception as exc:
+                    # 回滚失败不掩盖查找本身的结果（找到与否都已确定），单独记录
+                    log.warning("[adapter] sticker_list_rollback_failed group_id=%s error=%s: %s",
+                                group_id, type(exc).__name__, exc)
+            if found is None:
+                raise RuntimeError("没有找到动画表情消息")
+            _, _, rect = found
+            image = gui._grab_screen((rect.left, rect.top, rect.right, rect.bottom))
+            path = Path(self._media_dir) / f"sticker_{int(time.time() * 1000)}.png"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            image.save(path)
+        except DuplicateGroupNameError:
+            # 群名重复的原因已在 _group_name 里记录；不截图
+            return None
+        except Exception as exc:
+            log.warning("[adapter] sticker_capture_failed group_id=%s error=%s: %s",
+                        group_id, type(exc).__name__, exc)
+            return None
+        log.info("[adapter] sticker_captured group_id=%s path=%s", group_id, path)
+        return str(path)
 
     def download_image(self, msg: NewMessage) -> str | None:
         """下载图片消息并解密成常见图片格式，返回落盘路径；下载不到时返回 None。
@@ -209,11 +291,38 @@ class WechatautoReplicaAdapter:
         if not self._account:
             # 未指定账号（单开场景）：交给库自己选择窗口
             return _load_quick_send()(text, target)
+        return self._gui().send_msg(text, target)
+
+    def _gui(self) -> object:
+        """构造发送文字、图片与截图表情包共用的 WeChatGUI，绑定到智能体账号自己的微信主窗口。
+
+        多个微信同时登录时，库默认按窗口标题找「微信」主窗口，可能选到别的账号；
+        指定了 bot.account 时，先找到该账号的进程，再用它的主窗口，确保图片是从智能体账号发出的。
+        未指定账号（单开场景）时句柄传 None：库会按窗口标题自己选择主窗口。
+        找不到指定账号的主窗口时抛出异常，不退回到库自动选择的窗口（那可能是别的账号）。
+        """
+        factory = self._gui_factory or _load_gui_factory()
+        if not self._account:
+            return factory(None)
         hwnd = self._account_main_hwnd()
         if hwnd is None:
             raise RuntimeError("找不到智能体账号对应的微信主窗口，请确认该账号的微信已登录且窗口已打开")
-        gui = self._gui_factory or _load_gui_factory()
-        return gui(hwnd).send_msg(text, target)
+        return factory(hwnd)
+
+    @staticmethod
+    def _send_result(response: object, group_id: str, event: str) -> SendResult:
+        """把库的发送结果转成 SendResult；失败时用 event 作为日志里的事件名（send_failed / image_send_failed）。"""
+        if isinstance(response, bool):
+            ok = response
+        else:
+            ok = bool(getattr(response, "is_success", getattr(response, "success", True)))
+        if not ok:
+            log.error("[adapter] %s group_id=%s response=%s", event, group_id, response)
+        # 库的返回值是 dict 子类：失败原因在 message 键里，没有时退回整个返回值
+        detail = getattr(response, "message", None)
+        if detail is None and isinstance(response, dict):
+            detail = response.get("message")
+        return SendResult(ok, "" if ok else str(detail or response))
 
     def _account_main_hwnd(self) -> int | None:
         """定位指定账号的微信主窗口句柄：先用密钥提取接口找出登录该账号的进程，再找它的主窗口。"""

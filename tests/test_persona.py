@@ -87,3 +87,11 @@ def test_context_media_placeholders():
     assert [c["content"] for c in build_context_messages([msg("", msg_type="文件")], anonymize=True)] == [
         "成员1: [文件]",
     ]
+
+
+def test_context_shows_a_placeholder_for_stickers():
+    # 表情包消息的正文是空的（内容加密存放），上下文里用占位符代替，模型才知道群友发过表情
+    context = build_context_messages([msg("", msg_type="动画表情"), msg("", msg_type="动画表情", is_self=True)],
+                                     anonymize=False)
+    assert context == [{"role": "user", "content": "甲: [表情包]"},
+                       {"role": "assistant", "content": "[表情包]"}]

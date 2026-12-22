@@ -23,6 +23,14 @@ class WeChatAdapter(Protocol):
 
     def send_text(self, group_id: str, text: str) -> SendResult: ...
 
+    def send_image(self, group_id: str, path: str) -> SendResult:
+        """发送本地图片（表情包以图片消息发出）；失败原因在 error 里。"""
+        ...
+
+    def capture_sticker(self, group_id: str) -> str | None:
+        """（实验性）对群里最新一条表情包消息截图，返回图片路径；取不到时返回 None。"""
+        ...
+
     def download_image(self, msg: NewMessage) -> str | None:
         """下载图片消息，返回本地文件路径；下载不到时返回 None。"""
         ...

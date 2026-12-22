@@ -24,3 +24,15 @@ def test_fake_adapter_can_fail_after_n_successful_sends():
     assert adapter.send_text("1@chatroom", "第一段").ok
     assert not adapter.send_text("1@chatroom", "第二段").ok
     assert not adapter.send_text("2@chatroom", "换一个群也失败").ok  # 计数按整个接入层累计
+
+
+def test_fake_adapter_records_images_and_returns_a_preset_sticker_capture():
+    # 图片发送记录到 sent_images（与文字的 sent 分开）；表情包截图默认取不到，登记路径后返回它
+    adapter = FakeAdapter()
+    assert adapter.capture_sticker("1@chatroom") is None
+    assert adapter.send_image("1@chatroom", "data/stickers/a.gif").ok
+    assert adapter.sent_images == [("1@chatroom", "data/stickers/a.gif")] and adapter.sent == []
+    adapter.image_send_should_fail = True
+    assert not adapter.send_image("1@chatroom", "data/stickers/b.gif").ok
+    adapter.captured_sticker = "data/media/sticker_1.png"
+    assert adapter.capture_sticker("1@chatroom") == "data/media/sticker_1.png"

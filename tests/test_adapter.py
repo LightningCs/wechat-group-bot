@@ -1,14 +1,17 @@
 import logging
+import re
 import sqlite3
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
 from tests.helpers import msg
 from wechat_group_bot.adapter import wechatauto_replica as adapter_module
 from wechat_group_bot.adapter.wechatauto_replica import TIE_OVERFETCH, WechatautoReplicaAdapter
 from wechat_group_bot.config import DEFAULT_MEDIA_DIR
-from wechat_group_bot.models import GroupInfo
+from wechat_group_bot.models import STICKER_MSG, GroupInfo
 
 
 class FakeRawDb:
@@ -378,3 +381,275 @@ def test_media_download_failure_returns_none(adapter, media, caplog):
     assert "media_unavailable" not in caplog.text
     # 下载失败的原因在媒体文件本身，与数据库连接是否有效无关：不清空缓存的连接
     assert adapter._db is not None
+
+
+# ---- 表情包 ----
+
+def test_sticker_rows_are_recognized_as_sticker_messages(adapter):
+    # 库把表情包消息标成「动画表情」，正文只是占位符：归一成单独的一类（正文置空），
+    # 既不是系统消息（提问附带表情包截图时要能找到它），也不当作图片（它的文件取不出来，下载不到）
+    adapter._db.rows = [
+        {"sort_seq": 1, "sender_username": "wxid_a", "type": "动画表情", "create_time": 1001,
+         "content": "wxid_a:\n<msg><emoji md5=\"abc\" /></msg>", "local_id": 1, "shard": "message_0"},
+        {"sort_seq": 2, "sender_username": "wxid_b", "type": "动画表情", "create_time": 1002,
+         "content": "", "local_id": 2, "shard": "message_0"},
+    ]
+    first, second = adapter.recent_messages("1@chatroom", 10)
+    assert (first.msg_type, first.is_system, first.text) == (STICKER_MSG, False, "")
+    assert (second.msg_type, second.sender_name) == (STICKER_MSG, "乙")
+
+
+class FakeImageGui:
+    """替身 WeChatGUI：记录收到的参数，不接触微信窗口。sent 记录 (句柄, 会话名, 图片路径)。"""
+
+    def __init__(self, hwnd, sent=None, image_ok=True):
+        self.hwnd = hwnd
+        self.sent = sent if sent is not None else []
+        self.image_ok = image_ok
+
+    def send_image(self, path, who):
+        self.sent.append((self.hwnd, who, path))
+        return SimpleNamespace(is_success=self.image_ok, message="" if self.image_ok else "图片发送失败")
+
+
+def _image(tmp_path, name="smile.gif") -> str:
+    path = tmp_path / name
+    Image.new("RGB", (4, 4)).save(path)
+    return str(path)
+
+
+def test_send_image_goes_through_the_pinned_account_window(adapter, monkeypatch, tmp_path):
+    # 与发送文字一样：按账号找到对应进程，通过该进程的主窗口发送图片；群 ID 解析成群名后交给库
+    adapter._account = "wxid_me_14e2"
+    adapter._db.wxid = "wxid_me"
+    monkeypatch.setattr(WechatautoReplicaAdapter, "_weixin_pids", staticmethod(lambda: [11, 22]))
+    monkeypatch.setattr(adapter_module, "_extract_account_wxid",
+                        lambda pid: {11: "wxid_other", 22: "wxid_me"}.get(pid, ""))
+    monkeypatch.setattr(WechatautoReplicaAdapter, "_main_hwnd_of_pid",
+                        staticmethod(lambda pid: {22: 4321}.get(pid)))
+    sent = []
+    adapter._gui_factory = lambda hwnd: FakeImageGui(hwnd, sent)
+    path = _image(tmp_path)
+    assert adapter.send_image("1@chatroom", path).ok
+    assert sent == [(4321, "测试群", path)]
+
+
+def test_send_image_without_a_pinned_account_uses_the_library_default_window(adapter, tmp_path):
+    # 没有指定账号（单开场景）时，由库自己选择微信主窗口：句柄传 None，库会按窗口标题去找
+    sent = []
+    adapter._gui_factory = lambda hwnd: FakeImageGui(hwnd, sent)
+    assert adapter.send_image("1@chatroom", _image(tmp_path)).ok
+    assert [hwnd for hwnd, _, _ in sent] == [None]
+
+
+def test_pinned_account_without_window_cannot_send_images(adapter, monkeypatch, tmp_path):
+    # 找不到账号对应的微信窗口时明确失败，不退回到库自动选择的窗口（那可能是别的账号）
+    adapter._account = "wxid_me_14e2"
+    monkeypatch.setattr(WechatautoReplicaAdapter, "_weixin_pids", staticmethod(lambda: [11]))
+    monkeypatch.setattr(adapter_module, "_extract_account_wxid", lambda pid: "wxid_other")
+    sent = []
+    adapter._gui_factory = lambda hwnd: FakeImageGui(hwnd, sent)
+    result = adapter.send_image("1@chatroom", _image(tmp_path))
+    assert not result.ok and "微信主窗口" in result.error and sent == []
+
+
+def test_send_image_refuses_duplicate_group_names(caplog, tmp_path):
+    # 同名的群不止一个时无法保证打开的是目标群：与发送文字一样拒绝发送图片
+    raw = FakeRawDb()
+    raw.get_groups = lambda: [
+        {"username": "1@chatroom", "name": "测试群"},
+        {"username": "2@chatroom", "name": "测试群"},
+    ]
+    adapter = WechatautoReplicaAdapter()
+    adapter._db, adapter._self_id = raw, "wxid_me"
+    sent = []
+    adapter._gui_factory = lambda hwnd: FakeImageGui(hwnd, sent)
+    with caplog.at_level(logging.ERROR, logger="wechat_group_bot.adapter"):
+        result = adapter.send_image("1@chatroom", _image(tmp_path))
+    assert not result.ok and "群名重复" in result.error and sent == []
+    assert "[adapter] duplicate_group_name group_id=1@chatroom name=测试群" in caplog.text
+
+
+def test_send_image_rejects_missing_and_non_image_files(adapter, tmp_path, caplog):
+    # 文件不存在或不是图片时不去操作微信窗口：库只认这几种图片后缀，其他文件粘贴进去也发不成图片消息
+    sent = []
+    adapter._gui_factory = lambda hwnd: FakeImageGui(hwnd, sent)
+    notes = tmp_path / "notes.txt"
+    notes.write_text("hello", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="wechat_group_bot.adapter"):
+        missing = adapter.send_image("1@chatroom", str(tmp_path / "gone.png"))
+        not_image = adapter.send_image("1@chatroom", str(notes))
+    assert not missing.ok and "不存在" in missing.error
+    assert not not_image.ok and "不是图片" in not_image.error
+    assert sent == []
+    assert "[adapter] image_file_missing group_id=1@chatroom path=" in caplog.text
+    assert "[adapter] image_not_an_image group_id=1@chatroom path=" in caplog.text
+
+
+def test_send_image_reports_failures_of_the_library(adapter, tmp_path, caplog):
+    # 库报告发送失败时，把原因带回去；库抛出异常（如操作窗口失败）同样报告失败并记录日志
+    adapter._gui_factory = lambda hwnd: FakeImageGui(hwnd, image_ok=False)
+    with caplog.at_level(logging.ERROR, logger="wechat_group_bot.adapter"):
+        result = adapter.send_image("1@chatroom", _image(tmp_path))
+    assert not result.ok and "图片发送失败" in result.error
+    assert "[adapter] image_send_failed group_id=1@chatroom" in caplog.text
+
+    def raise_window_error(hwnd):
+        raise RuntimeError("窗口未找到")
+
+    adapter._gui_factory = raise_window_error
+    with caplog.at_level(logging.ERROR, logger="wechat_group_bot.adapter"):
+        result = adapter.send_image("1@chatroom", _image(tmp_path))
+    assert not result.ok and "窗口未找到" in result.error
+    assert "error=RuntimeError" in caplog.text
+
+
+def test_send_image_reports_db_failure_without_sending(adapter, tmp_path):
+    # 解析群名时数据库故障：不盲发图片
+    adapter._db = ClosedRawDb()
+    sent = []
+    adapter._gui_factory = lambda hwnd: FakeImageGui(hwnd, sent)
+    result = adapter.send_image("1@chatroom", _image(tmp_path))
+    assert not result.ok and "closed" in result.error
+    assert sent == [] and adapter._db is None
+
+
+class FakeStickerUia:
+    """替身 UIA 引擎：记录打开过的会话、查找谓词与回滚动作；found 指定找到的消息行，None 表示没找到。"""
+
+    def __init__(self, found):
+        self.found = found
+        self.opened: list[str] = []
+        self.predicate = None
+        self.match_last = None
+        self.scrolled_to_bottom = 0
+
+    def ensure_window(self):
+        return True
+
+    def current_chat(self):
+        return "别的群"
+
+    def open_chat(self, who):
+        self.opened.append(who)
+        return True
+
+    def find_in_message_list(self, predicate, match_last=False, max_scrolls=40):
+        self.predicate, self.match_last = predicate, match_last
+        return self.found
+
+    def scroll_message_list_to_bottom(self):
+        self.scrolled_to_bottom += 1
+        return True
+
+
+class FakeStickerGui(FakeImageGui):
+    """能截图的替身 WeChatGUI：uia 指定 UIA 引擎（None 表示 UIA 不可用），grabbed 记录截图区域。"""
+
+    def __init__(self, hwnd, uia, grabbed, grab_error=None):
+        super().__init__(hwnd)
+        self.uia = uia
+        self.grabbed = grabbed
+        self.grab_error = grab_error
+
+    def _get_uia(self):
+        return self.uia
+
+    def _grab_screen(self, box):
+        if self.grab_error is not None:
+            raise self.grab_error
+        self.grabbed.append(box)
+        return Image.new("RGB", (box[2] - box[0], box[3] - box[1]), (255, 0, 0))
+
+
+RECT = SimpleNamespace(left=10, top=20, right=110, bottom=120)
+
+
+def _capture_adapter(monkeypatch, tmp_path, uia, grabbed, recognize=True, grab_error=None):
+    """打开识别开关、绑定账号窗口的接入层；截图保存在临时目录下的 media 里。
+
+    截图前接入层会先等会话渲染稳定（0.6 秒），单元测试里把这段等待去掉。
+    """
+    monkeypatch.setattr(adapter_module, "_STICKER_SETTLE_SECONDS", 0)
+    adapter = WechatautoReplicaAdapter(account="wxid_me_14e2", media_dir=str(tmp_path / "media"),
+                                      recognize_received=recognize)
+    adapter._db, adapter._self_id = FakeRawDb(), "wxid_me"
+    adapter._account_main_hwnd = lambda: 4321
+    adapter._gui_factory = lambda hwnd: FakeStickerGui(hwnd, uia, grabbed, grab_error)
+    return adapter
+
+
+def test_capture_sticker_is_off_by_default(monkeypatch, tmp_path):
+    # 识别收到的表情包是实验性功能，默认关闭：关闭时直接返回 None，不碰微信窗口
+    grabbed: list = []
+    uia = FakeStickerUia(RECT)
+    # recognize_received 取默认值（False）
+    adapter = _capture_adapter(monkeypatch, tmp_path, uia, grabbed, recognize=False)
+    assert adapter.capture_sticker("1@chatroom") is None
+    assert grabbed == [] and uia.opened == []
+
+
+def test_capture_sticker_saves_the_latest_sticker_row(monkeypatch, tmp_path, caplog):
+    # 打开该群会话 → 找到最新一条「动画表情」消息行 → 按它的屏幕矩形截图保存到 media_dir，返回文件路径
+    uia = FakeStickerUia(("mmui::ChatBubbleItemView", "动画表情", RECT))
+    grabbed: list = []
+    adapter = _capture_adapter(monkeypatch, tmp_path, uia, grabbed)
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.adapter"):
+        path = adapter.capture_sticker("1@chatroom")
+    assert path is not None
+    assert path.startswith(str(tmp_path / "media")) and re.fullmatch(r"sticker_\d+\.png", Path(path).name)
+    assert uia.opened == ["测试群"]  # 当前打开的是别的群，所以先打开目标群
+    assert uia.match_last is True
+    # 谓词只认「动画表情」消息行：最新的表情包正是要截图的那一条
+    assert uia.predicate("mmui::ChatBubbleItemView", "动画表情") is True
+    assert uia.predicate("mmui::ChatBubbleItemView", "你好") is False
+    assert uia.predicate("mmui::ChatItemView", "动画表情") is True
+    # 截图区域就是消息行的屏幕矩形
+    assert grabbed == [(RECT.left, RECT.top, RECT.right, RECT.bottom)]
+    # 截完把消息列表滚回底部：不然列表停在历史消息上，之后发出去的消息用户看不到
+    assert uia.scrolled_to_bottom == 1
+    assert Image.open(path).size == (100, 100)
+    assert "[adapter] sticker_captured group_id=1@chatroom path=" in caplog.text
+
+
+@pytest.mark.parametrize("uia, grab_error, reason", [
+    (None, None, "UIA 不可用"),                                    # UIA 引擎不可用
+    (FakeStickerUia(None), None, "没有找到"),                       # 可视区里没有表情包消息
+    (FakeStickerUia(("mmui::ChatBubbleItemView", "动画表情", RECT)), RuntimeError("屏幕锁定"), "屏幕锁定"),  # 截图失败
+])
+def test_capture_sticker_returns_none_when_a_step_fails(monkeypatch, tmp_path, caplog, uia, grab_error, reason):
+    # 任何一步失败都返回 None 并记录原因：问答层据此照常只回答文字问题
+    grabbed_boxes: list = []
+    adapter = _capture_adapter(monkeypatch, tmp_path, uia, grabbed_boxes, grab_error=grab_error)
+    with caplog.at_level(logging.WARNING, logger="wechat_group_bot.adapter"):
+        assert adapter.capture_sticker("1@chatroom") is None
+    assert "[adapter] sticker_capture_failed group_id=1@chatroom" in caplog.text and reason in caplog.text
+    if uia is not None:
+        # 没找到表情时列表可能已被翻到历史区，同样要滚回底部
+        assert uia.scrolled_to_bottom == 1
+    assert grabbed_boxes == []
+
+
+def test_capture_sticker_fails_when_the_chat_cannot_be_opened(monkeypatch, tmp_path, caplog):
+    uia = FakeStickerUia(RECT)
+    uia.open_chat = lambda who: False
+    adapter = _capture_adapter(monkeypatch, tmp_path, uia, [])
+    with caplog.at_level(logging.WARNING, logger="wechat_group_bot.adapter"):
+        assert adapter.capture_sticker("1@chatroom") is None
+    assert "无法打开会话" in caplog.text
+
+
+def test_capture_sticker_fails_on_duplicate_group_names(monkeypatch, tmp_path, caplog):
+    # 同名的群无法唯一定位：不截图
+    raw = FakeRawDBWithDuplicateNames()
+    uia = FakeStickerUia(RECT)
+    adapter = _capture_adapter(monkeypatch, tmp_path, uia, [])
+    adapter._db = raw
+    with caplog.at_level(logging.ERROR, logger="wechat_group_bot.adapter"):
+        assert adapter.capture_sticker("1@chatroom") is None
+    assert "duplicate_group_name" in caplog.text and uia.opened == []
+
+
+class FakeRawDBWithDuplicateNames(FakeRawDb):
+    def get_groups(self):
+        return [{"username": "1@chatroom", "name": "测试群"}, {"username": "2@chatroom", "name": "测试群"}]

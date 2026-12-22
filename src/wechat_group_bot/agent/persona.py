@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from wechat_group_bot.models import FILE_MSG, IMAGE_MSG, NewMessage
+from wechat_group_bot.models import FILE_MSG, IMAGE_MSG, STICKER_MSG, NewMessage
 
 MAX_FIELD_CHARS = 500
 MAX_EXAMPLES = 5
@@ -129,9 +129,11 @@ def render_system_prompt(base: str, profile: StyleProfile, rules: str = REPLY_RU
 
 
 def _display_text(m: NewMessage) -> str:
-    """消息在对话记录里的显示文本：媒体消息没有可读的正文（图片为空、文件只有文件名），用占位符代替。"""
+    """消息在对话记录里的显示文本：媒体消息没有可读的正文（图片、表情包为空，文件只有文件名），用占位符代替。"""
     if m.msg_type == IMAGE_MSG:
         return "[图片]"
+    if m.msg_type == STICKER_MSG:
+        return "[表情包]"
     if m.msg_type == FILE_MSG:
         return f"[文件：{m.text}]" if m.text else "[文件]"
     return m.text

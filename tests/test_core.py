@@ -75,6 +75,8 @@ def test_route_media_messages(tmp_path):
     assert route(msg("服务器故障.log", msg_type="文件"), cfg).kind == "media"
     # 自己发的图片仍然忽略
     assert route(msg("", msg_type="图片", is_self=True), cfg).kind == "ignore"
+    # 表情包与图片一样只作为问答上下文：不是提问，不参与关键词匹配，也不写群聊样本
+    assert route(msg("", msg_type="动画表情"), cfg).kind == "media"
 
 
 def test_in_cooldown_counts_replied_hits_per_group(db):

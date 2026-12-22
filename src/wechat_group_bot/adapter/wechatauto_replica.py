@@ -11,6 +11,7 @@ import time
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable
 
 from PIL import Image, ImageChops, ImageStat
@@ -317,7 +318,11 @@ class WechatautoReplicaAdapter:
             return SendResult(False, f"不是图片文件：{path}")
         try:
             target = self._group_name(group_id)
-            response = self._gui().send_image(path, target)
+            gui = self._gui()
+            response = self._send_image_via_uia(gui, target, path)
+            if response is None:
+                # 界面自动化通道不可用：退回库的默认方式（依赖截图定位输入框）
+                response = gui.send_image(path, target)
         except DuplicateGroupNameError as exc:
             # 与发送文字一样：群名重复时无法保证打开的是目标群，不发送
             return SendResult(False, str(exc))
@@ -325,6 +330,31 @@ class WechatautoReplicaAdapter:
             log.error("[adapter] image_send_failed group_id=%s error=%s: %s", group_id, type(exc).__name__, exc)
             return SendResult(False, f"{type(exc).__name__}: {exc}")
         return self._send_result(response, group_id, "image_send_failed")
+
+    def _send_image_via_uia(self, gui, who: str, path: str) -> object | None:
+        """优先通过界面自动化控件粘贴图片并发送；该通道不可用时返回 None，由调用方退回库的默认方式。
+
+        库的 send_image 入口在粘贴之前先用截图探测输入框：微信窗口位于副屏（窗口坐标为负）时，
+        截图得到的是空画面，探测必然失败并报「无法打开会话」，而真正的粘贴发送并不需要截图。
+        这里先打开会话，再直接取输入框控件完成粘贴。
+        """
+        get_uia = getattr(gui, "_get_uia", None)
+        if get_uia is None:
+            return None
+        if not gui.ensure_visible():
+            return None
+        uia = get_uia()
+        if uia is None or not uia.open_chat(who):
+            log.warning("[adapter] image_uia_open_chat_failed who=%s", who)
+            return None
+        edit = gui._uia_edit_control()
+        if edit is None:
+            log.info("[adapter] image_uia_input_unavailable who=%s", who)
+            return None
+        ok = bool(gui._paste_attachment_and_send_uia(edit, path))
+        if not ok:
+            log.error("[adapter] image_uia_paste_failed who=%s path=%s", who, path)
+        return SimpleNamespace(is_success=ok, message="" if ok else "图片已粘贴但未检测到草稿")
 
     def capture_sticker(self, group_id: str, deadline: float | None = None) -> str | None:
         """对该群聊天窗口里可见的最靠下一条表情包消息截图，返回 PNG 文件路径（实验性）；取不到时返回 None。

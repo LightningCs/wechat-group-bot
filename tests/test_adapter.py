@@ -444,6 +444,78 @@ def test_send_image_goes_through_the_pinned_account_window(adapter, monkeypatch,
     assert sent == [(4321, "测试群", path)]
 
 
+class FakeUiaEditGui(FakeImageGui):
+    """带界面自动化通道的替身：uia_edit 为 None 表示取不到输入框控件。"""
+
+    def __init__(self, hwnd, sent=None, uia_edit=object(), paste_ok=True):
+        super().__init__(hwnd, sent)
+        self.uia_edit = uia_edit
+        self.paste_ok = paste_ok
+        self.pasted = []
+        self.opened = []
+        self._uia = SimpleNamespace(open_chat=lambda who: self.opened.append(who) or True)
+
+    def ensure_visible(self):
+        return True
+
+    def _get_uia(self):
+        return self._uia
+
+    def _uia_edit_control(self):
+        return self.uia_edit
+
+    def _paste_attachment_and_send_uia(self, edit, path):
+        self.pasted.append((self.hwnd, path))
+        return self.paste_ok
+
+
+def _pin_account(adapter, monkeypatch):
+    adapter._account = "wxid_me_14e2"
+    adapter._db.wxid = "wxid_me"
+    monkeypatch.setattr(WechatautoReplicaAdapter, "_weixin_pids", staticmethod(lambda: [11, 22]))
+    monkeypatch.setattr(adapter_module, "_extract_account_wxid",
+                        lambda pid: {11: "wxid_other", 22: "wxid_me"}.get(pid, ""))
+    monkeypatch.setattr(WechatautoReplicaAdapter, "_main_hwnd_of_pid",
+                        staticmethod(lambda pid: {22: 4321}.get(pid)))
+
+
+def test_send_image_prefers_the_uia_paste_path_without_screenshot(adapter, monkeypatch, tmp_path):
+    # 微信窗口在副屏时，库的 send_image 入口靠截图探测输入框会失败；
+    # 这里直接通过界面自动化控件粘贴，不再调用库的 send_image
+    _pin_account(adapter, monkeypatch)
+    sent, gui_holder = [], {}
+
+    def make_gui(hwnd):
+        gui_holder["gui"] = FakeUiaEditGui(hwnd, sent)
+        return gui_holder["gui"]
+
+    adapter._gui_factory = make_gui
+    path = _image(tmp_path)
+    assert adapter.send_image("1@chatroom", path).ok
+    gui = gui_holder["gui"]
+    assert gui.opened == ["测试群"] and gui.pasted == [(4321, path)]
+    assert sent == []  # 没有走库的 send_image
+
+
+def test_send_image_falls_back_to_the_library_when_uia_input_is_unavailable(adapter, monkeypatch, tmp_path):
+    # 取不到输入框控件（界面自动化不可用）时，退回库的默认发送方式
+    _pin_account(adapter, monkeypatch)
+    sent = []
+    adapter._gui_factory = lambda hwnd: FakeUiaEditGui(hwnd, sent, uia_edit=None)
+    path = _image(tmp_path)
+    assert adapter.send_image("1@chatroom", path).ok
+    assert sent == [(4321, "测试群", path)]
+
+
+def test_send_image_reports_a_failed_uia_paste(adapter, monkeypatch, tmp_path, caplog):
+    _pin_account(adapter, monkeypatch)
+    sent = []
+    adapter._gui_factory = lambda hwnd: FakeUiaEditGui(hwnd, sent, paste_ok=False)
+    result = adapter.send_image("1@chatroom", _image(tmp_path))
+    assert not result.ok and "未检测到草稿" in result.error
+    assert sent == []
+
+
 def test_send_image_without_a_pinned_account_uses_the_library_default_window(adapter, tmp_path):
     # 没有指定账号（单开场景）时，由库自己选择微信主窗口：句柄传 None，库会按窗口标题去找
     sent = []

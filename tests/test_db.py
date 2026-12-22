@@ -87,6 +87,14 @@ def test_chat_samples_since_returns_one_group_within_the_window(db):
     assert db.chat_samples_since("2@chatroom", since=1000, limit=10) == []
 
 
+def test_chat_samples_since_filters_by_message_time_not_processing_time(db):
+    # 停机期间积压的消息在重启后才处理：样本的 created_at 是「现在」，msg_time 才是消息实际发出的时间。
+    # 场景要的是「这段时间群里正在聊的」，必须按 msg_time 筛选，否则积压的旧消息会被当成正在进行的聊天
+    db.add_chat_sample("1@chatroom", "成员1", "一小时前的消息", msg_time=100, now=3600)
+    db.add_chat_sample("1@chatroom", "成员2", "刚才的消息", msg_time=3500, now=3501)
+    assert [r["text"] for r in db.chat_samples_since("1@chatroom", since=3000, limit=10)] == ["刚才的消息"]
+
+
 def test_style_versions_and_rollback(db):
     assert db.active_style_version() == 0
     assert db.get_style(0) is None

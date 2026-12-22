@@ -252,16 +252,18 @@ class Database:
         return [dict(r) for r in reversed(rows)]
 
     def chat_samples_since(self, group_id: str, since: float, limit: int) -> list[dict]:
-        """某个群自 since 起新写入的群聊样本，按时间先后排列（旧的在前），最多 limit 条（取最近的）。
+        """某个群自 since 以来发出的群聊样本，按写入先后排列（旧的在前），最多 limit 条（取最近的）。
 
         主动活跃以这段时间的群聊为场景。不能先取全库最近 limit 条再按群过滤：
         其他群的消息一多，就会把这个群的样本挤出结果，让这个群看起来「没有新消息」。
+        筛选用的是消息的发送时间 msg_time，而不是写入时间 created_at：停机期间积压的消息在重启后才处理，
+        写入时间是「现在」，按它筛选会把一小时前的聊天当成群里正在聊的话题。
         """
         if limit <= 0:
             return []
         rows = self._conn.execute(
             "SELECT group_id, sender_alias, text, msg_time FROM chat_sample"
-            " WHERE group_id = ? AND created_at >= ? ORDER BY id DESC LIMIT ?",
+            " WHERE group_id = ? AND msg_time >= ? ORDER BY id DESC LIMIT ?",
             (group_id, since, limit),
         ).fetchall()
         return [dict(r) for r in reversed(rows)]

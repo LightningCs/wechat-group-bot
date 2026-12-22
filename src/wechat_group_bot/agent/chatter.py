@@ -76,34 +76,39 @@ class ChatterService:
     def due(self, group_id: str, now: float) -> bool:
         """现在是否该为这个群检查要不要主动发言。
 
-        条件是开关开启、不在免打扰时段，且距上次发言已满 interval_minutes（或还从没发言过）。
+        条件是开关开启、不在免打扰时段，且距上一次到期检查已满 interval_minutes（或还从没检查过）。
         主循环每一轮轮询都会调用它：不满足时就不必再去查群聊样本。
         """
         if not self._cfg.chatter_enabled:
             return False
         if self._limiter.in_quiet_hours(now):
             return False
+        return self._interval_elapsed(group_id, now)
+
+    def _interval_elapsed(self, group_id: str, now: float) -> bool:
+        """这个群自上一次到期检查起是否已满 interval_minutes；还从没检查过时为 True。"""
         last = self._db.get_setting(_setting_key("last", group_id))
         return last is None or now - float(last) >= self._cfg.chatter_interval_minutes * 60
 
     def maybe_start(self, group_id: str, now: float, scene_samples: list[dict]) -> bool:
         """到点时为这个群主动发一轮消息，返回这一轮是否至少发出了一条。
 
-        只有「开关开启、距上次发言已满 interval_minutes、不在免打扰时段、场景里有群成员的新消息」时才会尝试，
-        其余情况直接返回 False，既不发送也不留记录：这些条件每一轮轮询都会被检查，逐次记录只会在
-        qa_log 里堆下大量无用的跳过记录。
+        只有「开关开启、距上一次到期检查已满 interval_minutes、不在免打扰时段、场景里有群成员的新消息」
+        时才会尝试，其余情况直接返回 False，既不发送也不往 qa_log 写记录：这些条件每一轮轮询都会被检查，
+        逐次记录只会在 qa_log 里堆下大量无用的跳过记录。
         发言时机按调用方传入的 now 判断；对话窗口的截止时间按最后一条消息实际发出的时刻计算。
         """
         if not self.due(group_id, now):
             return False
+
+        # 走到这里就是一次到期的检查：先把「上次检查时间」记为现在，下一个周期从这一刻起算。
+        # 检查的节奏因此是固定的：没有可发言的场景、额度用尽、模型故障、中途出错，下一次检查都要再等一个间隔。
+        # 不记录的话这个群会一直停在「到期」状态：模型故障或额度用尽时之后的每一轮轮询都会重新调用模型；
+        # 冷清的群刚来第一条消息时，智能体也会在下一轮轮询里立刻插话，像是一直盯着群看
+        self._db.set_setting(_setting_key("last", group_id), str(now))
         if not scene_samples:
             log.debug("[chatter] skipped group_id=%s reason=no_samples", group_id)
             return False
-
-        # 走到这里就算一次尝试：先把「上次发言时间」记为这一轮的时间。无论这次尝试的结果如何
-        # （额度用尽、模型故障、中途出错），下一次尝试都要再等一个间隔；否则模型故障或额度用尽时，
-        # 之后的每一轮轮询都会重新尝试，变成对模型的连续无效调用
-        self._db.set_setting(_setting_key("last", group_id), str(now))
         if not self._limiter.check(group_id, now)[0]:
             self._record(group_id, "", 0, SKIPPED_RATE_LIMIT)
             return False
@@ -213,10 +218,11 @@ class ChatterService:
         records = self._db.recent_qa_send_times((SENT, CONVERSATION_ANSWERED), now - 3600)
         for group_id, sent_at in records:
             self._limiter.record(group_id, sent_at)
-        # 第一次运行的群还没有活跃时间：从启动时刻开始计第一个周期，
-        # 否则启动后群里出现的第一条消息就会立刻触发一轮主动发言
+        # 每次启动都重新开始第一个周期：还从没检查过的群，以及上次检查早已超过一个间隔的群（如停机后重启），
+        # 都从启动时刻开始计。照搬一个过期的旧值，启动后群里出现的第一条消息就会立刻触发一轮主动发言。
+        # 周期还没走完的群保留原值：已经等过的时间不必重新等一遍
         for group_id in self._cfg.groups:
-            if self._db.get_setting(_setting_key("last", group_id)) is None:
+            if self._interval_elapsed(group_id, now):
                 self._db.set_setting(_setting_key("last", group_id), str(now))
         log.info("[chatter] restored records=%s", len(records))
 

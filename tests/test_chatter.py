@@ -132,8 +132,11 @@ def test_no_burst_without_new_samples(tmp_path, db):
     assert env.service.maybe_start(GROUP, TEST_NOW, []) is False
     assert env.llm.calls == [] and env.adapter.sent == []
     assert _statuses(db) == []
-    # 群里一有新消息，下一轮检查就会发言（不必再等一个间隔）
-    assert env.service.maybe_start(GROUP, TEST_NOW + 1, _scene("有人吗")) is True
+    # 到期的检查没有可发言的场景时，下一个周期从这次检查起算：冷清的群来了第一条消息，
+    # 智能体不会在下一轮轮询里立刻插话，而是等到下一次到点检查
+    assert env.service.maybe_start(GROUP, TEST_NOW + 1, _scene("有人吗")) is False
+    assert env.llm.calls == [] and env.adapter.sent == []
+    assert env.service.maybe_start(GROUP, TEST_NOW + 5 * 60, _scene("有人吗")) is True
     assert len(env.adapter.sent) == 2
 
 
@@ -142,11 +145,12 @@ def test_due_reports_whether_the_chatter_interval_has_elapsed(tmp_path, db):
     env = _make_env(tmp_path, db, chatter={"interval_minutes": 5})
     assert env.service.due(GROUP, TEST_NOW) is True
     env.service.maybe_start(GROUP, TEST_NOW, [])
-    # 没有样本的检查不算一次发言：仍然到了可以发言的时间
-    assert env.service.due(GROUP, TEST_NOW + 1) is True
-    env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥"))
+    # 没有样本的检查同样重新起算一个周期：下一段间隔走完之前不再检查
     assert env.service.due(GROUP, TEST_NOW + 5 * 60 - 1) is False
     assert env.service.due(GROUP, TEST_NOW + 5 * 60) is True
+    env.service.maybe_start(GROUP, TEST_NOW + 5 * 60, _scene("聊点啥"))
+    assert env.service.due(GROUP, TEST_NOW + 10 * 60 - 1) is False
+    assert env.service.due(GROUP, TEST_NOW + 10 * 60) is True
     # 间隔按群计算：另一个群不受影响
     assert env.service.due("2@chatroom", TEST_NOW) is True
     # 免打扰时段内不主动发言，也就不做这项检查
@@ -329,6 +333,23 @@ def test_restore_rebuilds_the_hourly_cap_from_sent_records(tmp_path, db):
     # 2@chatroom 一小时内只发出过 1 条窗口回复（失败的活跃和问答的发送记录不算）：照常发言
     assert env.service.maybe_start("2@chatroom", TEST_NOW, _scene("聊点啥", group="2@chatroom")) is True
     assert [g for g, _ in env.adapter.sent] == ["2@chatroom", "2@chatroom"]
+
+
+def test_restore_starts_a_fresh_cycle_when_the_previous_one_is_overdue(tmp_path, db):
+    # 上次发言的时间早于「一个间隔之前」（如停机后重启）：照搬旧值会让启动后的第一次到期检查立即触发发言，
+    # 所以每次启动都重新开始第一个周期；周期还没走完的群保留原值，不必把已经等过的时间重新等一遍
+    db.set_setting(f"chatter_last_{GROUP}", str(TEST_NOW - 3600))
+    db.set_setting("chatter_last_2@chatroom", str(TEST_NOW - 60))
+    env = _make_env(tmp_path, db, groups=[GROUP, "2@chatroom", "3@chatroom"])
+    env.service.restore(TEST_NOW)
+    assert float(db.get_setting(f"chatter_last_{GROUP}")) == TEST_NOW
+    assert float(db.get_setting("chatter_last_2@chatroom")) == TEST_NOW - 60
+    # 从没主动发言过的群（第一次运行）同样从启动时刻开始计第一个周期
+    assert float(db.get_setting("chatter_last_3@chatroom")) == TEST_NOW
+    assert env.service.due(GROUP, TEST_NOW + 5 * 60 - 1) is False
+    assert env.service.due(GROUP, TEST_NOW + 5 * 60) is True
+    assert env.service.due("2@chatroom", TEST_NOW + 4 * 60 - 1) is False
+    assert env.service.due("2@chatroom", TEST_NOW + 4 * 60) is True
 
 
 def test_chatter_rate_limiter_is_independent_and_waits_the_burst_gap(tmp_path, db):

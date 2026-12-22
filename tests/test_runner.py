@@ -295,10 +295,13 @@ def test_welcome_and_answers_share_the_rate_limit(tmp_path, db):
 # ---- 主动活跃模式 ----
 
 def _chatter_env(tmp_path, db, *replies, **overrides):
-    """接入了活跃服务的主循环环境；replies 依次是主动发言、窗口内回复与问答所消耗的模型预设回复。"""
+    """接入了活跃服务、且第一个周期刚好走完的主循环环境；replies 依次是主动发言、窗口内回复与问答所消耗的模型预设回复。"""
     env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM(*replies), **overrides)
-    # 这些测试关注「周期到期之后」的行为：预先把上个周期标记为刚好到期，启动后第一轮即可触发
-    db.set_setting("chatter_last_1@chatroom", str(TEST_NOW - env.cfg.chatter_interval_minutes * 60))
+    # 这些测试关注「周期到期之后」的行为：让程序在一个间隔之前启动（第一个周期从启动时开始计时），
+    # 再把时钟拨到基准时刻——此时第一个周期刚好走完，启动后的第一轮轮询即可触发
+    env.clock[0] = TEST_NOW - env.cfg.chatter_interval_minutes * 60
+    env.runner.startup()
+    env.clock[0] = TEST_NOW
     return env
 
 
@@ -309,7 +312,9 @@ def _statuses(db):
 def test_chatter_is_triggered_after_the_interval_when_the_group_has_new_samples(tmp_path, db):
     env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("主动一\n主动二", "主动三\n主动四"))
     env.runner.startup()
-    env.adapter.add(msg("中午吃啥", seq=1))
+    # 启动之后群里才有人说话：场景只取这段时间内发出的消息
+    env.clock[0] = TEST_NOW + 10
+    env.adapter.add(msg("中午吃啥", seq=1, msg_time=TEST_NOW))
     assert env.runner.tick() == 1
     # 第一个周期从启动时算起：启动后不满一个间隔，即使群里已有新消息也不主动发言
     assert env.adapter.sent == [] and env.llm.calls == []
@@ -338,7 +343,6 @@ def test_chatter_is_triggered_after_the_interval_when_the_group_has_new_samples(
 
 def test_messages_inside_the_conversation_window_are_answered_without_mention(tmp_path, db):
     env = _chatter_env(tmp_path, db, "主动一\n主动二", "回复一", "回复二")
-    env.runner.startup()
     env.adapter.add(msg("中午吃啥", seq=1))
     env.runner.tick()  # 主动发言，对话窗口从最后一条主动消息发出后开始
     env.clock[0] = TEST_NOW + 10
@@ -364,7 +368,6 @@ def test_messages_inside_the_conversation_window_are_answered_without_mention(tm
 
 def test_window_replies_stop_at_max_replies_per_window(tmp_path, db):
     env = _chatter_env(tmp_path, db, "主动一\n主动二", "回复一", "回复二", "回复三", "不应被用到")
-    env.runner.startup()
     env.adapter.add(msg("中午吃啥", seq=1))
     env.runner.tick()
     for i in range(4):
@@ -382,7 +385,6 @@ def test_window_replies_stop_at_max_replies_per_window(tmp_path, db):
 def test_questions_keywords_and_media_keep_their_handling_inside_the_window(tmp_path, db):
     # 放宽每分钟上限：同一轮里问答与关键词回复先后各发一条；限流本身在 test_qa.py 里验证
     env = _chatter_env(tmp_path, db, "主动一\n主动二", "回答", "回复", limit={"per_group_per_minute": 10})
-    env.runner.startup()
     env.adapter.add(msg("中午吃啥", seq=1))
     env.runner.tick()
     # 窗口内的 @ 提问走问答流程（占问答额度，记录为 answered）；关键词命中照常回复规则内容；
@@ -401,7 +403,6 @@ def test_chatter_and_answers_have_separate_hourly_quotas(tmp_path, db):
     # 问答额度（limit.per_group_hourly）只有 1 条：主动发言发出 2 条后，@ 提问照常得到回答
     env = _chatter_env(tmp_path, db, "主动一\n主动二", "回答",
                        limit={"min_interval_seconds": [0, 0], "per_group_hourly": 1, "per_group_per_minute": 10})
-    env.runner.startup()
     env.adapter.add(msg("中午吃啥", seq=1))
     env.runner.tick()
     env.adapter.add(msg("@小助手 今天几号", seq=2))
@@ -414,7 +415,6 @@ def test_chatter_and_answers_have_separate_hourly_quotas(tmp_path, db):
 
 def test_chatter_does_nothing_when_disabled(tmp_path, db):
     env = _chatter_env(tmp_path, db, chatter={"enabled": False})
-    env.runner.startup()
     env.adapter.add(msg("中午吃啥", seq=1))
     assert env.runner.tick() == 1
     assert env.adapter.sent == [] and env.llm.calls == []
@@ -424,7 +424,6 @@ def test_chatter_does_nothing_when_disabled(tmp_path, db):
 
 def test_chatter_is_skipped_during_quiet_hours(tmp_path, db):
     env = _chatter_env(tmp_path, db, "主动一\n主动二")
-    env.runner.startup()
     env.clock[0] = datetime(2026, 12, 21, 23, 30).timestamp()
     env.adapter.add(msg("夜猫子", seq=1, msg_time=env.clock[0] - 10))
     assert env.runner.tick() == 1
@@ -439,17 +438,86 @@ def test_startup_restores_chatter_rate_limit_state(tmp_path, db):
     for offset in (1800, 1700, 1600, 1500, 1400, 1300):
         db.add_qa("1@chatroom", "", "主动活跃", "消息", 0, "chatter_sent", now=TEST_NOW - offset)
     env = _chatter_env(tmp_path, db, "主动一\n主动二")
-    env.runner.startup()
     env.adapter.add(msg("中午吃啥", seq=1))
     env.runner.tick()
     assert env.adapter.sent == [] and env.llm.calls == []
     assert _statuses(db)[-1] == "chatter_skipped_rate_limit"
 
 
+def test_backlogged_messages_are_samples_but_not_answered_in_the_window(tmp_path, db):
+    # 停机期间积压的普通消息在重启后才处理：它们照常写入群聊样本（风格进化要用），
+    # 但即使重启前留下的对话窗口还没结束，也不回复一条一小时前的消息
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("主动一\n主动二"))
+    db.set_setting("chatter_window_end_1@chatroom", str(TEST_NOW + 600))
+    env.runner.startup()
+    env.adapter.add(msg("一小时前的消息", seq=1, msg_time=TEST_NOW - 3600))
+    assert env.runner.tick() == 1
+    assert db.count_chat_samples_since(0) == 1
+    assert env.adapter.sent == [] and env.llm.calls == []
+    assert _statuses(db) == []
+
+
+def test_backlogged_samples_do_not_trigger_a_burst_after_restart(tmp_path, db):
+    # 上次发言是很久以前，停机期间群里的消息积压到现在才处理：
+    # 这些旧消息不是「正在聊的话题」，不能让智能体一启动就接着一小时前的话头发言
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("主动一\n主动二"))
+    db.set_setting("chatter_last_1@chatroom", str(TEST_NOW - 3600))
+    env.runner.startup()
+    env.adapter.add(msg("一小时前聊的", seq=1, msg_time=TEST_NOW - 3600))
+    assert env.runner.tick() == 1
+    assert db.count_chat_samples_since(0) == 1
+    assert env.adapter.sent == [] and env.llm.calls == []
+    assert _statuses(db) == []
+
+
+def test_restart_with_an_old_chatter_last_waits_one_full_interval(tmp_path, db):
+    # 重启前留下的「上次发言时间」早已过期：若照搬旧值，启动后群里来的第一条消息会立刻触发主动发言。
+    # 每次启动都重新开始第一个周期：启动后不满一个间隔时不主动发言
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("主动一\n主动二"))
+    db.set_setting("chatter_last_1@chatroom", str(TEST_NOW - 3600))
+    env.runner.startup()
+    # 启动后群里马上有人说话
+    env.clock[0] = TEST_NOW + 10
+    env.adapter.add(msg("中午吃啥", seq=1, msg_time=TEST_NOW))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == [] and env.llm.calls == []
+    interval = env.cfg.chatter_interval_minutes * 60
+    env.clock[0] = TEST_NOW + interval - 1
+    env.runner.tick()
+    assert env.adapter.sent == [] and env.llm.calls == []
+    # 启动后满一个间隔，且这段时间群里有新消息：才开始第一轮主动发言
+    env.clock[0] = TEST_NOW + interval
+    assert env.runner.tick() == 0
+    assert env.adapter.sent == [("1@chatroom", "主动一"), ("1@chatroom", "主动二")]
+
+
+def test_first_message_in_a_quiet_group_does_not_trigger_an_immediate_burst(tmp_path, db):
+    # 到点检查时群里没有新消息：这一次检查同样算一个周期，下一个周期从这一刻起算。
+    # 否则冷清的群里来了第一条消息，智能体会在几秒内插话，像是一直盯着群看
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("主动一\n主动二"))
+    env.runner.startup()
+    interval = env.cfg.chatter_interval_minutes * 60
+    env.clock[0] = TEST_NOW + interval
+    assert env.runner.tick() == 0
+    env.clock[0] = TEST_NOW + interval + 10
+    env.adapter.add(msg("有人吗", seq=1, msg_time=env.clock[0] - 10))
+    assert env.runner.tick() == 1
+    assert db.count_chat_samples_since(0) == 1
+    assert env.adapter.sent == [] and env.llm.calls == []
+    env.clock[0] = TEST_NOW + 2 * interval - 1
+    env.adapter.add(msg("在的", seq=2, msg_time=env.clock[0] - 10))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == []
+    # 下一次到点检查时这段时间里有群聊样本：这时才主动发言
+    env.clock[0] = TEST_NOW + 2 * interval
+    assert env.runner.tick() == 0
+    assert env.adapter.sent == [("1@chatroom", "主动一"), ("1@chatroom", "主动二")]
+    assert len(env.llm.calls) == 1
+
+
 def test_failing_chatter_does_not_block_the_loop(tmp_path, db, caplog):
     # 某个群的主动发言出错（如数据库故障）不能影响消息处理，也不能让主循环退出：记录后继续下一轮
     env = _chatter_env(tmp_path, db)
-    env.runner.startup()
 
     def boom(*args, **kwargs):
         raise RuntimeError("boom")
@@ -465,7 +533,6 @@ def test_failing_chatter_does_not_block_the_loop(tmp_path, db, caplog):
 def test_scene_samples_are_queried_only_when_the_chatter_interval_has_elapsed(tmp_path, db):
     # 轮询每几秒一轮：没到发言时间就不查群聊样本，避免每一轮都扫一遍样本表
     env = _chatter_env(tmp_path, db, "主动一\n主动二", "回复")
-    env.runner.startup()
     queries = []
     query = db.chat_samples_since
     db.chat_samples_since = lambda *args: queries.append(args) or query(*args)

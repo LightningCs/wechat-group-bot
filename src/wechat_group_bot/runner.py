@@ -119,8 +119,10 @@ class Runner:
             self._db.add_chat_sample(message.group_id, self._alias(message.sender_id),
                                      message.text, message.msg_time, now)
             # 对话窗口内的普通消息：照常写入群聊样本（它也是群成员的新消息），然后直接回复，不需要 @。
-            # 是否在窗口内、窗口的回复条数是否用完由活跃服务按群记录，回复占用的也是活跃额度而不是问答额度
+            # 是否在窗口内、窗口的回复条数是否用完由活跃服务按群记录，回复占用的也是活跃额度而不是问答额度。
+            # 停机期间积压的旧消息只写样本、不回复：对话窗口可能是重启前留下的，回复一条一小时前的消息只会让人莫名其妙
             if (self._chatter is not None and self._chatter.in_window(message.group_id, now)
+                    and not is_stale(message, now, self._cfg.max_question_age_minutes)
                     and self._chatter.window_replies_used(message.group_id)
                     < self._cfg.chatter_max_replies_per_window):
                 self._chatter.converse(message, self._context_for(message), now)
@@ -171,7 +173,8 @@ class Runner:
             try:
                 now = self._clock()
                 if self._chatter.due(group_id, now):
-                    # 场景最多取最近 context_messages 条，与问答的上下文一样：只看最近若干条发言，提示词的长度才有上限
+                    # 场景最多取最近 context_messages 条，与问答的上下文一样：只看最近若干条发言，提示词的长度才有上限。
+                    # 只取这段时间内发出的消息：停机期间积压的旧消息不是正在聊的话题，不能作为主动发言的场景
                     samples = self._db.chat_samples_since(
                         group_id, now - self._cfg.chatter_interval_minutes * 60, self._cfg.context_messages)
                     self._chatter.maybe_start(group_id, now, samples)

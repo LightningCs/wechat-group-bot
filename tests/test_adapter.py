@@ -723,6 +723,73 @@ def test_capture_sticker_fails_on_duplicate_group_names(monkeypatch, tmp_path, c
     assert "duplicate_group_name" in caplog.text and uia.opened == []
 
 
+def _capture_with_clock(monkeypatch, tmp_path, uia, clock):
+    """让接入层按给定的假时钟读取当前时间（截图的截止时间按它比较）；返回打开识别开关的接入层。"""
+    monkeypatch.setattr(adapter_module, "time", SimpleNamespace(time=lambda: clock[0], sleep=lambda seconds: None))
+    grabbed: list = []
+    return _capture_adapter(monkeypatch, tmp_path, uia, grabbed)
+
+
+def test_capture_sticker_gives_up_when_the_deadline_has_already_passed(monkeypatch, tmp_path, caplog):
+    # 截图有截止时间：还没开始就已经超过时直接放弃——不打开会话、不查找消息、不截图
+    clock = [1001.0]
+    uia = FakeStickerUia(STICKER_ROW)
+    adapter = _capture_with_clock(monkeypatch, tmp_path, uia, clock)
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.adapter"):
+        assert adapter.capture_sticker("1@chatroom", deadline=1000.0) is None
+    assert "[adapter] sticker_capture_timeout group_id=1@chatroom step=before_open_chat" in caplog.text
+    assert uia.opened == [] and uia.predicate is None and uia.scrolled_to_bottom == 0
+
+
+def test_capture_sticker_gives_up_between_steps_when_the_deadline_passes(monkeypatch, tmp_path, caplog):
+    # 截图分几步操作微信窗口，每一步都可能卡住：每一步之后都检查截止时间，超过就不再做后面的步骤
+    clock = [1000.0]
+    uia = FakeStickerUia(STICKER_ROW)
+    grabbed: list = []
+    adapter = _capture_with_clock(monkeypatch, tmp_path, uia, clock)
+
+    # 打开会话之后超时：不再查找消息行
+    original_open = uia.open_chat
+
+    def slow_open_chat(who):
+        clock[0] += 1.0  # 模拟打开会话花了 1 秒，超过了截止时间（0.5 秒后）
+        return True
+
+    uia.open_chat = slow_open_chat
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.adapter"):
+        assert adapter.capture_sticker("1@chatroom", deadline=1000.5) is None
+    assert "[adapter] sticker_capture_timeout group_id=1@chatroom step=open_chat" in caplog.text
+    assert uia.predicate is None and grabbed == []
+    uia.open_chat = original_open  # 第二次只让「查找消息行」变慢
+
+    # 查找消息行之后超时：不再截图
+    clock[0] = 1000.0
+    original_find = uia.find_in_message_list
+
+    def slow_find(predicate, match_last=False, max_scrolls=40):
+        clock[0] += 1.0
+        return original_find(predicate, match_last, max_scrolls)
+
+    uia.find_in_message_list = slow_find
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.adapter"):
+        assert adapter.capture_sticker("1@chatroom", deadline=1000.5) is None
+    assert "[adapter] sticker_capture_timeout group_id=1@chatroom step=find_in_message_list" in caplog.text
+    assert grabbed == []  # 找到了消息行也不截图
+
+
+def test_capture_sticker_without_a_deadline_is_not_limited(monkeypatch, tmp_path):
+    # 不传截止时间时不做时间限制（与之前的行为一致）
+    clock = [1000.0]
+    uia = FakeStickerUia(STICKER_ROW)
+    grabbed: list = []
+    adapter = _capture_with_clock(monkeypatch, tmp_path, uia, clock)
+
+    def slow_open_chat(who):
+        clock[0] = 5000.0  # 模拟打开会话花了很久
+        return True
+
+    uia.open_chat = slow_open_chat
+    assert adapter.capture_sticker("1@chatroom") is not None
 class FakeRawDBWithDuplicateNames(FakeRawDb):
     def get_groups(self):
         return [{"username": "1@chatroom", "name": "测试群"}, {"username": "2@chatroom", "name": "测试群"}]

@@ -41,6 +41,12 @@ STICKER_ONLY_ANSWER = "[表情包]"
 
 # 附件处理（下载、解析）的最长等待时间。主循环是单线程的：附件处理得再久，也不能让轮询一直停在这里
 ATTACHMENT_TIMEOUT_SECONDS = 60
+# 发送回复之前，还在运行的附件线程最多再等这么久。附件线程里只有表情包截图（见 capture_sticker）会操作微信窗口：
+# 它还在运行时发送回复，两边争用同一个窗口，回复可能被发进截图线程刚打开的会话
+ATTACHMENT_JOIN_SECONDS = 2
+# 表情包截图的截止时间（从开始截图起算的秒数）：截图线程自己按它放弃，所以必须小于 ATTACHMENT_TIMEOUT_SECONDS——
+# 问答流程不再等它之后，它不能还在操作微信窗口
+STICKER_CAPTURE_TIMEOUT_SECONDS = 45
 ATTACHMENT_LABEL = "附件内容（节选）："
 # 随问题附带的表情包截图前面的说明。截图只是聊天窗口里的一块画面，不说明的话模型不知道这张图是什么
 STICKER_SCREENSHOT_LABEL = "提问之前群里那条表情包的截图："
@@ -220,7 +226,7 @@ class AnswerService:
             if image_msg is not None:
                 handle("image", image_msg, self._image_data_url)
             elif sticker_msg is not None:
-                handle("sticker", sticker_msg, self._sticker_data_url)
+                handle("sticker", sticker_msg, lambda media: self._sticker_data_url(media, capture_deadline))
             if file_msg is not None:
                 handle("file", file_msg, self._file_text)
 
@@ -229,6 +235,8 @@ class AnswerService:
         if self._attachment_worker is not None and self._attachment_worker.is_alive():
             log.info("[qa] attachment_busy group_id=%s sort_seq=%s", msg.group_id, msg.sort_seq)
             return None, "", ""
+        # 截图线程按这个截止时间自行放弃（见接入层的 capture_sticker）
+        capture_deadline = self._clock() + STICKER_CAPTURE_TIMEOUT_SECONDS
         # 守护线程：下载卡住时线程无法强行终止，只能让它在后台自然结束（结果不再采用），也不能拖住进程退出
         worker = threading.Thread(target=work, name="attachment", daemon=True)
         self._attachment_worker = worker
@@ -260,13 +268,13 @@ class AnswerService:
             return None
         return self._image_file_data_url("image", media, path)
 
-    def _sticker_data_url(self, media: NewMessage) -> str | None:
+    def _sticker_data_url(self, media: NewMessage, deadline: float) -> str | None:
         """把提问之前那条表情包消息的截图压缩后转成 data URL；截不到时返回 None。
 
         表情包的内容加密存放、取不出文件，只能对屏幕上显示的那条消息截图（见接入层的 capture_sticker），
-        所以只有它仍是群里的最新消息时才截得到。
+        所以只有它仍是群里的最新消息时才截得到。deadline 是截图的截止时间，超过后接入层放弃截图。
         """
-        path = self._adapter.capture_sticker(media.group_id)
+        path = self._adapter.capture_sticker(media.group_id, deadline)
         if path is None:
             # 截不到的原因（表情已不是最新消息、窗口打不开等）接入层已经记录；这里记一条，
             # 日志里能看出这次提问因此没有带上表情包
@@ -325,6 +333,8 @@ class AnswerService:
     def send_reply(self, group_id: str, text: str, sticker_ids: list[int] = ()) -> str:
         """发送一条逻辑回复：等待随机间隔、复查免打扰、分段连续发送文字、再发送附带的表情包；整条回复只计入一次限流。
 
+        发送之前先确认附件线程（表情包截图）已经结束，最多再等 ATTACHMENT_JOIN_SECONDS 秒：截图线程操作微信窗口时，
+        发送回复会与它争用同一个窗口。
         返回 sent / quiet / send_failed，调用方据此决定如何记录结果：quiet 不是发送故障，
         而是等到发送时已进入免打扰时段，这一条并没有发出去。
         第一段文字（只发表情时是第一张发出去的表情）发送成功就计入一次限流，之后的分段与表情不再重复记录。
@@ -337,6 +347,14 @@ class AnswerService:
         if self._limiter.in_quiet_hours(now):
             log.info("[qa] skipped_quiet_before_send group_id=%s", group_id)
             return "quiet"
+        # 附件线程还没结束（截图卡住，附件等待已经超时）时，发送前最多再等 ATTACHMENT_JOIN_SECONDS 秒：
+        # 它还在操作微信窗口，这时发送回复会与它争用窗口。等不完也照常发送，但留下日志
+        worker = self._attachment_worker
+        if worker is not None and worker.is_alive():
+            worker.join(ATTACHMENT_JOIN_SECONDS)
+            if worker.is_alive():
+                log.info("[qa] attachment_worker_still_running group_id=%s waited_seconds=%s",
+                         group_id, ATTACHMENT_JOIN_SECONDS)
         counted = False
         for segment in split_text(text, SEGMENT_CHARS):
             if not self._send_segment(group_id, segment):

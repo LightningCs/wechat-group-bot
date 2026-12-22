@@ -329,7 +329,7 @@ class WechatautoReplicaAdapter:
             return SendResult(False, f"{type(exc).__name__}: {exc}")
         return self._send_result(response, group_id, "image_send_failed")
 
-    def capture_sticker(self, group_id: str) -> str | None:
+    def capture_sticker(self, group_id: str, deadline: float | None = None) -> str | None:
         """对该群聊天窗口里最新的一条表情包消息截图，返回 PNG 文件路径（实验性）；取不到时返回 None。
 
         微信 4.x 把表情包内容加密存放，无法从数据库取出表情文件，只能对屏幕上显示的那条消息截图，
@@ -337,19 +337,36 @@ class WechatautoReplicaAdapter:
         按它的屏幕矩形截图 → 从整行截图里裁出表情本身（去掉发送者的头像与昵称，见 _crop_sticker_bubble），
         保存到 media_dir。所以只有该表情仍是这个群的最新消息时才截得到它。
         裁出来的画面太小或全黑（锁屏、定位到了别的文字行等）时不保存，按失败处理。
+        deadline（epoch 秒）是这次截图的截止时间：每一步之后都检查，超过后不再做后面的步骤（不查找消息、不截图），
+        返回 None。截图在后台线程里运行，而问答流程只在有限的时间里等它（见 agent/qa.py）：
+        不设截止时间的话，截图线程会在问答流程开始发送回复之后还在操作微信窗口，两边争用同一个窗口。
         每一步失败都返回 None 并记录原因（问答层据此照常只回答文字）；stickers.recognize_received 关闭时直接返回 None。
         """
         if not self._recognize_received:
             return None
+
+        def expired(step: str) -> bool:
+            """超过截止时间了吗？超过时记一条日志，说明是在哪一步之后放弃的。"""
+            if deadline is None or time.time() <= deadline:
+                return False
+            log.info("[adapter] sticker_capture_timeout group_id=%s step=%s deadline=%s", group_id, step, deadline)
+            return True
+
         try:
+            if expired("before_open_chat"):
+                return None
             target = self._group_name(group_id)
             gui = self._gui()
             uia = gui._get_uia()
             if uia is None or not uia.ensure_window():
                 raise RuntimeError("UIA 不可用，无法定位表情消息")
+            if expired("ensure_window"):
+                return None
             if uia.current_chat() != target and not uia.open_chat(target):
                 raise RuntimeError(f"无法打开会话：{target}")
             time.sleep(_STICKER_SETTLE_SECONDS)
+            if expired("open_chat"):
+                return None
             try:
                 found = uia.find_in_message_list(_is_sticker_row, match_last=True, max_scrolls=_STICKER_MAX_SCROLLS)
             finally:
@@ -363,6 +380,8 @@ class WechatautoReplicaAdapter:
             if found is None:
                 raise RuntimeError("没有找到动画表情消息")
             _, _, rect = found
+            if expired("find_in_message_list"):
+                return None
             image = _crop_sticker_bubble(gui._grab_screen((rect.left, rect.top, rect.right, rect.bottom)))
             if image is None:
                 raise RuntimeError(f"无法从消息行截图里定位到可用的表情：截图全黑或背景不是浅色（{rect.right - rect.left}"

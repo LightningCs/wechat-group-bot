@@ -50,7 +50,7 @@ class FakeAdapter:
             return SendResult(False, "模拟图片发送失败")
         return SendResult(True)
 
-    def capture_sticker(self, group_id):
+    def capture_sticker(self, group_id, deadline=None):
         return self.captured_sticker
 
     def download_image(self, msg):

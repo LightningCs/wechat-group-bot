@@ -25,14 +25,14 @@ def _local_ts(hour, minute=0, second=0):
     return datetime(2026, 12, 21, hour, minute, second).timestamp()
 
 
-def _make_env(tmp_path, db, adapter=None, llm=None, **overrides):
+def _make_env(tmp_path, db, adapter=None, llm=None, sleep=None, **overrides):
     """按给定配置组装问答服务：时钟由测试推进，默认的接入层与模型都是假实现。"""
     cfg = write_config(tmp_path, **overrides)
     clock = [TEST_NOW]
     adapter = adapter or FakeAdapter()
     llm = llm or FakeLLM("这是回答")
     limiter = RateLimiter(cfg, randrange=lambda lo, hi: 0)
-    service = AnswerService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None)
+    service = AnswerService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=sleep or (lambda s: None))
     return SimpleNamespace(cfg=cfg, clock=clock, adapter=adapter, llm=llm, service=service,
                            limiter=limiter, db=db)
 
@@ -634,7 +634,7 @@ def test_stickers_are_captured_only_when_recognition_is_enabled(tmp_path, db, ca
     # 识别功能默认关闭：关闭时不去操作微信窗口，也不为截不到的表情记日志
     env = _make_env(tmp_path, db, stickers={"recognize_received": recognize})
     asked = []
-    env.adapter.capture_sticker = lambda group_id: asked.append(group_id) or None
+    env.adapter.capture_sticker = lambda group_id, deadline=None: asked.append(group_id) or None
     with caplog.at_level(logging.INFO, logger="wechat_group_bot.qa"):
         env.service.answer(msg("@小助手 什么意思", seq=2), "什么意思",
                            [msg("", seq=1, msg_type="动画表情")], now=TEST_NOW)
@@ -647,7 +647,7 @@ def test_an_image_message_takes_precedence_over_a_sticker_capture(tmp_path, db):
     env = _make_env(tmp_path, db, stickers={"recognize_received": True})
     env.adapter.attachments[("1@chatroom", 2)] = _attachment(tmp_path, "shot.png", png_bytes())
     asked = []
-    env.adapter.capture_sticker = lambda group_id: asked.append(group_id) or None
+    env.adapter.capture_sticker = lambda group_id, deadline=None: asked.append(group_id) or None
     context = [msg("", seq=1, msg_type="动画表情"), msg("", seq=2, msg_type="图片")]
     env.service.answer(msg("@小助手 看看", seq=3), "看看", context, now=TEST_NOW)
     assert asked == [] and _sent_image(env.llm.calls[0][1][-1]["content"]).size == (4, 3)
@@ -660,8 +660,72 @@ def test_sticker_capture_obeys_the_attachment_lookback_and_age(tmp_path, db, loo
     env = _make_env(tmp_path, db, qa={"attachment_lookback_messages": lookback},
                     stickers={"recognize_received": True})
     asked = []
-    env.adapter.capture_sticker = lambda group_id: asked.append(group_id) or None
+    env.adapter.capture_sticker = lambda group_id, deadline=None: asked.append(group_id) or None
     sticker = msg("", seq=1, msg_type="动画表情", msg_time=TEST_NOW - age_minutes * 60)
     context = [sticker, msg("哈哈", seq=2)]
     env.service.answer(msg("@小助手 什么意思", seq=3), "什么意思", context, now=TEST_NOW)
     assert asked == (["1@chatroom"] if captured else [])
+
+
+def test_the_sticker_capture_gets_a_deadline_shorter_than_the_attachment_timeout(tmp_path, db):
+    # 截图要操作微信窗口，可能卡住：问答层给它一个截止时间（当前时刻起 45 秒），超过后截图线程自行放弃。
+    # 这个时限必须短于附件等待时间，截图线程才能在主循环不再等待之前停下来
+    assert qa_module.STICKER_CAPTURE_TIMEOUT_SECONDS == 45
+    assert qa_module.STICKER_CAPTURE_TIMEOUT_SECONDS < qa_module.ATTACHMENT_TIMEOUT_SECONDS
+    env = _make_env(tmp_path, db, stickers={"recognize_received": True})
+    deadlines = []
+    env.adapter.capture_sticker = lambda group_id, deadline=None: deadlines.append(deadline) or None
+    env.service.answer(msg("@小助手 这是什么表情", seq=2), "这是什么表情",
+                       [msg("", seq=1, msg_type="动画表情")], now=TEST_NOW)
+    assert deadlines == [TEST_NOW + 45]
+
+
+def test_sending_waits_briefly_for_a_sticker_capture_that_is_still_running(tmp_path, db, monkeypatch, caplog):
+    # 截图线程还在操作微信窗口时不能立刻发送：两边争用同一个窗口，消息可能发进截图线程刚打开的会话。
+    # 发送前最多再等一小会儿（2 秒）；等不完就照常发送，并记一条日志说明附件线程还在运行
+    monkeypatch.setattr(qa_module, "ATTACHMENT_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(qa_module, "ATTACHMENT_JOIN_SECONDS", 0.05)
+    release = threading.Event()
+
+    class SlowCaptureAdapter(FakeAdapter):
+        def capture_sticker(self, group_id, deadline=None):
+            release.wait(5)  # 模拟迟迟不结束的截图
+            return None
+
+    env = _make_env(tmp_path, db, adapter=SlowCaptureAdapter(), stickers={"recognize_received": True})
+    question = msg("@小助手 这是什么表情", seq=2)
+    sticker = [msg("", seq=1, msg_type="动画表情")]
+    try:
+        with caplog.at_level(logging.INFO, logger="wechat_group_bot.qa"):
+            assert env.service.answer(question, "这是什么表情", sticker, now=TEST_NOW) == ANSWERED
+        # 附件等待超时（只回答文字）；发送前又等了一会儿，截图线程仍未结束
+        assert "[qa] attachment_timeout group_id=1@chatroom sort_seq=2" in caplog.text
+        assert "[qa] attachment_worker_still_running group_id=1@chatroom waited_seconds=0.05" in caplog.text
+        assert env.llm.calls[0][1][-1] == {"role": "user", "content": "【本次提问】这是什么表情"}
+        assert env.adapter.sent == [("1@chatroom", "这是回答")]
+    finally:
+        release.set()
+
+
+def test_sending_does_not_wait_once_the_sticker_capture_has_finished(tmp_path, db, monkeypatch, caplog):
+    # 截图线程在发送前的随机等待期间结束了：发送时不必再等，也不记「附件线程还在运行」的日志
+    monkeypatch.setattr(qa_module, "ATTACHMENT_TIMEOUT_SECONDS", 0.05)
+    release = threading.Event()
+
+    class SlowCaptureAdapter(FakeAdapter):
+        def capture_sticker(self, group_id, deadline=None):
+            release.wait(5)
+            return None
+
+    def sleep(seconds):
+        # 模拟发送前的等待：这段时间里截图线程结束了
+        release.set()
+        env.service._attachment_worker.join(5)
+
+    env = _make_env(tmp_path, db, adapter=SlowCaptureAdapter(), stickers={"recognize_received": True},
+                    sleep=sleep)
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.qa"):
+        assert env.service.answer(msg("@小助手 这是什么表情", seq=2), "这是什么表情",
+                                  [msg("", seq=1, msg_type="动画表情")], now=TEST_NOW) == ANSWERED
+    assert "[qa] attachment_timeout group_id=1@chatroom sort_seq=2" in caplog.text
+    assert "attachment_worker_still_running" not in caplog.text

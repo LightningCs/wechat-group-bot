@@ -18,7 +18,7 @@ from typing import Callable
 from wechat_group_bot.adapter.base import WeChatAdapter
 from wechat_group_bot.agent.llm_client import LLMClient
 from wechat_group_bot.agent.persona import RULES_WITHOUT_QUESTION_MARK, build_context_messages
-from wechat_group_bot.agent.qa import QUESTION_MARK, STICKER_ONLY_ANSWER, AnswerService
+from wechat_group_bot.agent.qa import STICKER_ONLY_ANSWER, AnswerService
 from wechat_group_bot.agent.stickers import StickerLibrary
 from wechat_group_bot.config import Config
 from wechat_group_bot.core.ratelimit import RateLimiter
@@ -282,12 +282,13 @@ class ChatterService:
         system_prompt = self._sender.system_prompt(version, catalog=catalog)
         # 与问答一致：先给出群聊上下文，再单独标出本次要回复的那条消息，避免模型把上下文里其他人的发言也逐条回应
         messages = build_context_messages(context, self._cfg.anonymize_context)
-        messages.append({"role": "user", "content": f"{QUESTION_MARK}{msg.text}"})
-        try:
-            reply = self._llm.chat(system_prompt, messages)
-        except Exception as exc:
+        # 窗口内的消息同样可能附带图片、文件，或紧挨着一条表情包、引用了一条表情包：
+        # 与问答共用同一套附件准备（下载/解析/截图），否则用户刚发完表情包再说话，智能体看不到它
+        messages.append({"role": "user", "content": self._reply_sender.question_content(msg, msg.text, context)})
+        reply = self._reply_sender.generate_reply(system_prompt, messages, msg)
+        if reply is None:
             log.error("[chatter] conversation_llm_failed group_id=%s sort_seq=%s error=%s",
-                      msg.group_id, msg.sort_seq, exc)
+                      msg.group_id, msg.sort_seq, "模型未返回回答（详见 [qa] 日志）")
             return self._record_conversation(msg, "", version, CONVERSATION_LLM_FAILED)
         # 对话窗口内的回复不 @ 任何人：即使打开了 qa.mention_asker（它只用于问答），或模型顺着上下文在开头 @ 了人，
         # 发出去之前也去掉。回复里单独成行的表情请求（[表情: 编号]）在文字发出后再发；

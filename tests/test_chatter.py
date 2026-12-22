@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.helpers import TEST_NOW, FakeLLM, OrderedAdapter, index_stickers, msg, write_config
+from tests.helpers import TEST_NOW, FakeLLM, OrderedAdapter, index_stickers, msg, png_bytes, write_config
 from wechat_group_bot.adapter.fake import FakeAdapter
 from wechat_group_bot.agent.chatter import (
     CONVERSATION_ANSWERED, CONVERSATION_LLM_FAILED, CONVERSATION_SEND_FAILED, CONVERSATION_SKIPPED_QUIET,
@@ -265,6 +265,37 @@ def test_converse_replies_without_mention_and_counts_the_reply(tmp_path, db):
     assert env.service.window_replies_used(GROUP) == 1
     assert env.service.converse(msg("谢谢", seq=8), [], TEST_NOW + 6) == CONVERSATION_ANSWERED
     assert env.service.window_replies_used(GROUP) == 2
+
+
+def test_converse_reads_a_nearby_sticker_screenshot(tmp_path, db):
+    # 对话窗口内的消息也能看到紧挨着的表情包：与问答一样，截图随问题交给模型
+    env = _make_env(tmp_path, db, llm=FakeLLM(BURST_REPLY, "窗口回复"), stickers={"recognize_received": True})
+    assert env.service.maybe_start(GROUP, TEST_NOW, _scene("在聊")) is True
+    sticker_path = tmp_path / "sticker_1.png"
+    sticker_path.write_bytes(png_bytes())
+    env.adapter.captured_sticker = str(sticker_path)
+    sticker = msg("", seq=6, msg_type="动画表情")
+    assert env.service.converse(msg("你是乐子吗", seq=7), [sticker], TEST_NOW + 5) == CONVERSATION_ANSWERED
+    content = env.llm.calls[1][1][-1]["content"]
+    assert isinstance(content, list)
+    assert content[0] == {"type": "text", "text": "【本次提问】你是乐子吗"}
+    assert content[1]["text"].startswith("提问之前")
+    assert content[2]["type"] == "image_url"
+    assert env.adapter.sent[-1] == (GROUP, "窗口回复")
+
+
+def test_converse_reads_the_sticker_it_quotes(tmp_path, db):
+    # 引用一条表情包问「你看得到吗」：问题本身就指向那条表情包，即使上下文里没有它也要截图
+    env = _make_env(tmp_path, db, llm=FakeLLM(BURST_REPLY, "看得到"), stickers={"recognize_received": True})
+    assert env.service.maybe_start(GROUP, TEST_NOW, _scene("在聊")) is True
+    sticker_path = tmp_path / "sticker_1.png"
+    sticker_path.write_bytes(png_bytes())
+    env.adapter.captured_sticker = str(sticker_path)
+    quote = msg("你看得到奶龙表情包吗", seq=7, msg_type="文本", quoted_type="47")
+    assert env.service.converse(quote, [], TEST_NOW + 5) == CONVERSATION_ANSWERED
+    content = env.llm.calls[1][1][-1]["content"]
+    assert content[0] == {"type": "text", "text": "【本次提问】你看得到奶龙表情包吗"}
+    assert content[2]["type"] == "image_url"
 
 
 def test_burst_messages_never_start_with_a_mention(tmp_path, db):

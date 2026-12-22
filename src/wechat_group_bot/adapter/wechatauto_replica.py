@@ -27,6 +27,8 @@ log = logging.getLogger("wechat_group_bot.adapter")
 APP_MSG_TYPE = "文件/链接/卡片"
 # appmsg 的 type 为 6 表示文件消息；库的下载接口也是按这个判据找文件的
 FILE_APPMSG_TYPE = "6"
+# appmsg 的 type 为 57 表示引用回复：<title> 是回复的正文，<refermsg><type> 是被引用消息的原始类型
+QUOTE_APPMSG_TYPE = "57"
 # 带 DOCTYPE / ENTITY 的 XML 不解析：正文来自群成员，实体展开可能耗尽内存
 _DOCTYPE_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)", re.IGNORECASE)
 
@@ -185,8 +187,8 @@ class DuplicateGroupNameError(Exception):
     """目标群与另一个群同名：库按名称打开会话，无法保证发到的是目标群。"""
 
 
-def _file_appmsg_title(text: str) -> str | None:
-    """文件消息返回 XML 中 <title> 里的文件名（没有 title 时为空串），不是文件消息返回 None。"""
+def _parse_appmsg(text: str) -> tuple[str, ET.Element] | None:
+    """解析应用消息（appmsg）XML，返回 (appmsg 的 type, appmsg 元素)；不是 appmsg 或无法解析时返回 None。"""
     if "<appmsg" not in text or _DOCTYPE_RE.search(text):
         return None
     try:
@@ -196,32 +198,52 @@ def _file_appmsg_title(text: str) -> str | None:
     # appmsg 是应用消息的最外层元素（个别情况下外面还包一层 msg）；与库的下载接口一样只认这一层
     appmsg = root if root.tag == "appmsg" else root.find("appmsg")
     kind = appmsg.find("type") if appmsg is not None else None
-    if kind is None or (kind.text or "").strip() != FILE_APPMSG_TYPE:
+    if kind is None:
         return None
+    return (kind.text or "").strip(), appmsg
+
+
+def _appmsg_title(appmsg: ET.Element) -> str:
+    """appmsg 的 <title> 文本（没有 title 时为空串）；实体已由 XML 解析还原。"""
     title = appmsg.find("title")
     return (title.text or "").strip() if title is not None else ""
 
 
-def _classify(row_type: str, text: str) -> tuple[str, str]:
-    """把库给出的消息类型归一成几类，返回 (类别, 正文)。
+def _quoted_type(appmsg: ET.Element) -> str:
+    """引用回复所引用那条消息的原始类型码（<refermsg><type>），取不到时为空串。"""
+    refer = appmsg.find("refermsg")
+    qtype = refer.find("type") if refer is not None else None
+    return (qtype.text or "").strip() if qtype is not None else ""
+
+
+def _classify(row_type: str, text: str) -> tuple[str, str, str]:
+    """把库给出的消息类型归一成几类，返回 (类别, 正文, 引用的消息类型码)。
 
     图片与文件不再是系统消息：提问时要在上下文里找到它们，把附件交给模型。
     图片正文只是库生成的占位符，没有含义，置空；文件的正文只保留文件名。
     表情包的内容加密存放，正文（旧版是一段 XML，新版常为空）没有可读内容，同样置空。
+    引用回复（appmsg type=57）在库里与链接、卡片同属「文件/链接/卡片」：它是一句话，按文本处理，
+    正文取 <title>；同时记下被引用消息的类型码，引用的是表情包时提问要据此去截图那条表情包。
     """
     if row_type == TEXT_MSG:
-        return TEXT_MSG, text
+        return TEXT_MSG, text, ""
     if row_type == IMAGE_MSG:
-        return IMAGE_MSG, ""
+        return IMAGE_MSG, "", ""
     if row_type == STICKER_MSG:
-        return STICKER_MSG, ""
+        return STICKER_MSG, "", ""
     if row_type == FILE_MSG:
-        return FILE_MSG, _file_appmsg_title(text) or ""
+        parsed = _parse_appmsg(text)
+        title = _appmsg_title(parsed[1]) if parsed is not None and parsed[0] == FILE_APPMSG_TYPE else ""
+        return FILE_MSG, title, ""
     if row_type == APP_MSG_TYPE:
-        title = _file_appmsg_title(text)
-        if title is not None:
-            return FILE_MSG, title
-    return SYSTEM_MSG, text
+        parsed = _parse_appmsg(text)
+        if parsed is not None:
+            kind, appmsg = parsed
+            if kind == FILE_APPMSG_TYPE:
+                return FILE_MSG, _appmsg_title(appmsg), ""
+            if kind == QUOTE_APPMSG_TYPE:
+                return TEXT_MSG, _appmsg_title(appmsg), _quoted_type(appmsg)
+    return SYSTEM_MSG, text, ""
 
 
 def _extract_account_wxid(pid: int) -> str:
@@ -630,7 +652,7 @@ class WechatautoReplicaAdapter:
             head, body = content.split(":\n", 1)
             if head and " " not in head:
                 sender, text = head, body
-        msg_type, text = _classify(str(row.get("type") or ""), text)
+        msg_type, text, quoted_type = _classify(str(row.get("type") or ""), text)
         return NewMessage(
             group_id=group_id,
             sort_seq=int(row["sort_seq"]),
@@ -643,6 +665,7 @@ class WechatautoReplicaAdapter:
             local_id=int(row.get("local_id") or 0),
             shard=str(row.get("shard") or ""),
             msg_type=msg_type,
+            quoted_type=quoted_type,
         )
 
     def _name_of(self, sender_id: str) -> str:

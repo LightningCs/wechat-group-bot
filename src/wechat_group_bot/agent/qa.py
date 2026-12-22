@@ -14,7 +14,7 @@ from wechat_group_bot.agent.stickers import StickerLibrary
 from wechat_group_bot.config import Config, KeywordRule
 from wechat_group_bot.core.ratelimit import RateLimiter
 from wechat_group_bot.core.trigger import is_stale
-from wechat_group_bot.models import FILE_MSG, IMAGE_MSG, STICKER_MSG, NewMessage
+from wechat_group_bot.models import FILE_MSG, IMAGE_MSG, STICKER_MSG, TEXT_MSG, NewMessage
 from wechat_group_bot.storage.db import Database
 from wechat_group_bot.utils.documents import SUPPORTED_SUFFIXES, extract_text
 from wechat_group_bot.utils.images import IMAGE_SUFFIXES, encode_image, jpeg_data_url
@@ -52,11 +52,22 @@ STICKER_CAPTURE_TIMEOUT_SECONDS = 45
 ATTACHMENT_LABEL = "附件内容（节选）："
 # 随问题附带的表情包截图前面的说明。截图只是聊天窗口里的一块画面，不说明的话模型不知道这张图是什么
 STICKER_SCREENSHOT_LABEL = "提问之前群里那条表情包的截图："
+# 被引用消息的原始类型码里，表示表情包的那几个（旧版 47，4.x 新版 11000）
+QUOTED_STICKER_TYPES = ("47", "11000")
+
+
+def _is_sticker_reference(m: NewMessage) -> bool:
+    """表情包消息本身，或引用回复了一条表情包的消息。
+
+    引用回复没有可下载的文件，但被引用的那条表情包往往还在聊天窗口里：把它当作表情包引用去截图。
+    """
+    return m.msg_type == STICKER_MSG or (m.msg_type == TEXT_MSG and m.quoted_type in QUOTED_STICKER_TYPES)
 
 
 def _nearest_attachments(question: NewMessage, context: list[NewMessage], lookback: int, max_age_minutes: int
                          ) -> tuple[NewMessage | None, NewMessage | None, NewMessage | None]:
-    """提问之前的最近 lookback 条消息里，距提问不超过 max_age 分钟的图片、文件与表情包，各取离提问最近的一个。
+    """提问之前的最近 lookback 条消息里，距提问不超过 max_age 分钟的图片、文件与表情包（含引用表情包的回复），
+    各取离提问最近的一个。
 
     新旧按消息的发送时间计算，而不是按当前时间：停机后补答时，附件算不算「刚发的」只取决于它与提问的先后。
     """
@@ -65,7 +76,7 @@ def _nearest_attachments(question: NewMessage, context: list[NewMessage], lookba
     fresh = [m for m in window if question.msg_time - m.msg_time <= max_age_minutes * 60]
     return (next((m for m in reversed(fresh) if m.msg_type == IMAGE_MSG), None),
             next((m for m in reversed(fresh) if m.msg_type == FILE_MSG), None),
-            next((m for m in reversed(fresh) if m.msg_type == STICKER_MSG), None))
+            next((m for m in reversed(fresh) if _is_sticker_reference(m)), None))
 
 
 class AnswerService:
@@ -110,8 +121,8 @@ class AnswerService:
         system_prompt = self.system_prompt(version, catalog=catalog)
         messages = build_context_messages(context, self._cfg.anonymize_context)
         # 明确标出本次要回答的提问，避免模型把上下文里其他人的发言也当作问题逐条回应
-        messages.append({"role": "user", "content": self._question_content(msg, question, context)})
-        reply = self._generate_reply(system_prompt, messages, msg)
+        messages.append({"role": "user", "content": self.question_content(msg, question, context)})
+        reply = self.generate_reply(system_prompt, messages, msg)
         if reply is None:
             return self._record(msg, question, "", version, LLM_FAILED)
 
@@ -164,7 +175,7 @@ class AnswerService:
             return parse_sticker_requests(reply)
         return reply, []
 
-    def _generate_reply(self, system_prompt: str, messages: list[dict], msg: NewMessage) -> str | None:
+    def generate_reply(self, system_prompt: str, messages: list[dict], msg: NewMessage) -> str | None:
         """调用模型生成回答，失败时返回 None（原因已经记录，调用方只需记为 llm_failed）。
 
         带图片的请求失败时（主模型不支持图片输入、视觉模型不可用等），去掉图片再试一次：
@@ -188,7 +199,7 @@ class AnswerService:
             return None
 
     # ---- 提问附带的附件 ----
-    def _question_content(self, msg: NewMessage, question: str, context: list[NewMessage]) -> str | list[dict]:
+    def question_content(self, msg: NewMessage, question: str, context: list[NewMessage]) -> str | list[dict]:
         """组装本次提问的内容：纯文本；带图片时是「文字 [+ 图片说明] + 图片」的多段内容，与问题放进同一条 user 消息。"""
         image_url, image_label, file_text = self._prepare_attachments(msg, context)
         text = f"{QUESTION_MARK}{question}"
@@ -213,6 +224,9 @@ class AnswerService:
         """
         image_msg, file_msg, sticker_msg = _nearest_attachments(
             msg, context, self._cfg.attachment_lookback_messages, self._cfg.attachment_max_age_minutes)
+        # 提问本身就是「引用某条表情包问一句」时，被引用的表情包就在当前聊天窗口里，即使它已经不在上下文范围里也去截图
+        if sticker_msg is None and _is_sticker_reference(msg):
+            sticker_msg = msg
         # 识别收到的表情包要操作微信窗口截图（实验性功能），开关关闭时不做；
         # 同时有图片消息时只附带图片：图片能取到原图，比对着屏幕截图清楚
         if not self._cfg.stickers_recognize_received or image_msg is not None:

@@ -18,6 +18,7 @@ class NewMessage:
 
     local_id 与 shard 是这条消息在微信数据库里的行标识：下载图片、文件时要靠它们回查原消息。
     msg_type 是消息类别（文本 / 图片 / 文件 / 系统 / 表情包）。
+    quoted_type 是引用回复所引用那条消息的原始类型码（如 47 表示表情包）；不是引用回复时为空串。
     """
     group_id: str
     sort_seq: int
@@ -30,6 +31,7 @@ class NewMessage:
     local_id: int = 0
     shard: str = ""
     msg_type: str = TEXT_MSG
+    quoted_type: str = ""
 
 
 @dataclass(frozen=True)

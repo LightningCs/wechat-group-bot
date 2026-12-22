@@ -381,6 +381,26 @@ def test_messages_inside_the_conversation_window_are_answered_without_mention(tm
     assert _statuses(db) == ["chatter_sent"] * 2 + ["conversation_answered"] * 2
 
 
+def test_quote_reply_to_a_sticker_inside_the_window_sees_the_sticker(tmp_path, db):
+    # 线上复现：群里发了一张表情包 → 被 @ 回答（打开对话窗口）→ 引用这张表情包问「你看得到吗」（没有 @）
+    # 引用消息应被当成一句话得到回复，并把那条表情包的截图随问题交给模型
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("在的", "看得到"),
+                   stickers={"dir": str(tmp_path / "stickers"), "recognize_received": True})
+    sticker_path = tmp_path / "sticker_1.png"
+    sticker_path.write_bytes(png_bytes())
+    env.adapter.captured_sticker = str(sticker_path)
+    env.runner.startup()
+    env.adapter.add(msg("", seq=1, msg_type="动画表情"), msg("@小助手 在干嘛", seq=2))
+    assert env.runner.tick() == 2
+    assert _statuses(db)[-1] == "answered"
+    env.adapter.add(msg("你看得到奶龙表情包吗", seq=3, msg_type="文本", quoted_type="47"))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent[-1] == ("1@chatroom", "看得到")
+    assert _statuses(db)[-1] == "conversation_answered"
+    content = env.llm.calls[1][1][-1]["content"]
+    assert isinstance(content, list) and content[2]["type"] == "image_url"
+
+
 def test_window_replies_stop_at_max_replies_per_window(tmp_path, db):
     env = _chatter_env(tmp_path, db, "主动一\n主动二", "回复一", "回复二", "回复三", "不应被用到")
     env.adapter.add(msg("中午吃啥", seq=1))

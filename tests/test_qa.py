@@ -719,6 +719,27 @@ def test_an_image_message_takes_precedence_over_a_sticker_capture(tmp_path, db):
     assert asked == [] and _sent_image(env.llm.calls[0][1][-1]["content"]).size == (4, 3)
 
 
+def test_a_quote_reply_to_a_sticker_is_captured_even_outside_the_lookback(tmp_path, db):
+    # 用户引用一条表情包问「你看得到吗」：问题本身指的就是那条表情包，
+    # 即使它已经不在最近几条消息的范围内，也去截图它随问题交给模型
+    env = _make_env(tmp_path, db, stickers={"recognize_received": True})
+    env.adapter.captured_sticker = _attachment(tmp_path, "sticker_1.png", png_bytes())
+    question = msg("你看得到奶龙表情包吗", seq=10, msg_type="文本", quoted_type="47")
+    assert env.service.answer(question, "你看得到奶龙表情包吗", [], now=TEST_NOW) == ANSWERED
+    content = env.llm.calls[0][1][-1]["content"]
+    assert content[1] == {"type": "text", "text": STICKER_SCREENSHOT_LABEL}
+    assert _sent_image(content).size == (4, 3)
+
+
+def test_a_context_message_quoting_a_sticker_counts_as_a_sticker_reference(tmp_path, db):
+    # 上下文里有一条「引用表情包」的回复时，接下来 @ 提问同样会把那条表情包截图带上
+    env = _make_env(tmp_path, db, stickers={"recognize_received": True})
+    env.adapter.captured_sticker = _attachment(tmp_path, "sticker_1.png", png_bytes())
+    context = [msg("你看得到奶龙表情包吗", seq=1, msg_type="文本", quoted_type="47"), msg("听到没", seq=2)]
+    env.service.answer(msg("@小助手 听到没", seq=3), "听到没", context, now=TEST_NOW)
+    assert _sent_image(env.llm.calls[0][1][-1]["content"]).size == (4, 3)
+
+
 @pytest.mark.parametrize("lookback, age_minutes, captured", [(2, 5, True), (1, 5, False), (3, 6, False)])
 def test_sticker_capture_obeys_the_attachment_lookback_and_age(tmp_path, db, lookback, age_minutes, captured):
     # 与图片、文件附件同一套范围：提问之前的最近 attachment_lookback_messages 条消息里、

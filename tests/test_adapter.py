@@ -170,6 +170,26 @@ def test_file_row_is_recognized_without_a_title(adapter):
     assert (named.msg_type, named.is_system, named.text) == ("文件", False, "名单.txt")
 
 
+def test_quote_reply_rows_are_text_and_record_the_quoted_type(adapter):
+    # 引用回复在库里与链接、卡片同属「文件/链接/卡片」，靠 appmsg 的 type=57 区分：
+    # 正文是 <title> 里回复的那句话；<refermsg><type> 记下被引用消息的原始类型（47 = 表情包）
+    quote_sticker = ('<msg><appmsg appid="" sdkver="0"><title>你看得到奶龙表情包吗</title><type>57</type>'
+                     '<refermsg><content>&lt;msg&gt;&lt;emoji md5="x"/&gt;&lt;/msg&gt;</content>'
+                     "<type>47</type><fromusr>wxid_b</fromusr></refermsg></appmsg></msg>")
+    quote_text = '<appmsg><title>你说得对</title><type>57</type><refermsg><type>1</type></refermsg></appmsg>'
+    adapter._db.rows = [
+        {"sort_seq": 1, "sender_username": "wxid_b", "type": "文件/链接/卡片", "create_time": 1001,
+         "content": f"wxid_b:\n{quote_sticker}", "local_id": 3, "shard": "message_0"},
+        {"sort_seq": 2, "sender_username": "wxid_b", "type": "文件/链接/卡片", "create_time": 1002,
+         "content": f"wxid_b:\n{quote_text}", "local_id": 4, "shard": "message_0"},
+    ]
+    sticker_quote, text_quote = adapter.recent_messages("1@chatroom", 10)
+    assert (sticker_quote.msg_type, sticker_quote.is_system, sticker_quote.text,
+            sticker_quote.quoted_type) == ("文本", False, "你看得到奶龙表情包吗", "47")
+    assert (text_quote.msg_type, text_quote.is_system, text_quote.text,
+            text_quote.quoted_type) == ("文本", False, "你说得对", "1")
+
+
 def test_send_failure_is_reported(adapter):
     def raise_error(text, who):
         raise RuntimeError("窗口未找到")

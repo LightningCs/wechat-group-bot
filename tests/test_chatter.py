@@ -331,6 +331,26 @@ def test_converse_is_skipped_when_quiet_hours_begin_before_sending(tmp_path, db)
     assert env.service.window_replies_used(GROUP) == 0
 
 
+def test_open_window_opens_a_window_and_never_shortens_an_existing_one(tmp_path, db):
+    # 问答回复、关键词回复发出之后也会打开对话窗口：从 now 起持续 listen_seconds，窗口内的回复条数从 0 计
+    env = _make_env(tmp_path, db)
+    env.db.set_setting(f"chatter_window_replies_{GROUP}", "2")
+    env.service.open_window(GROUP, TEST_NOW)
+    assert env.service.in_window(GROUP, TEST_NOW + 59) is True
+    assert env.service.in_window(GROUP, TEST_NOW + 60) is False
+    assert env.service.window_replies_used(GROUP) == 0
+    # 这个群已有的窗口截止得更晚：只延长、不缩短；回复条数照常从 0 计
+    env.db.set_setting(f"chatter_window_end_{GROUP}", str(TEST_NOW + 300))
+    env.db.set_setting(f"chatter_window_replies_{GROUP}", "1")
+    env.service.open_window(GROUP, TEST_NOW + 10)
+    assert env.service.in_window(GROUP, TEST_NOW + 299) is True
+    assert env.service.in_window(GROUP, TEST_NOW + 300) is False
+    assert env.service.window_replies_used(GROUP) == 0
+    # 免打扰时段内不开窗口：这段时间本来就不会回复窗口内的消息，留下窗口只会多出一串「因免打扰跳过」的记录
+    env.service.open_window(GROUP, _local_ts(23, 30))
+    assert env.db.get_setting(f"chatter_window_end_{GROUP}") == str(TEST_NOW + 300)
+
+
 def test_chatter_can_be_turned_off(tmp_path, db):
     env = _make_env(tmp_path, db, chatter={"enabled": False})
     assert env.service.due(GROUP, TEST_NOW) is False

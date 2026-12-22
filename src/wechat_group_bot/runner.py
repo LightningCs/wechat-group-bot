@@ -12,7 +12,7 @@ from typing import Callable
 from wechat_group_bot.adapter.base import WeChatAdapter
 from wechat_group_bot.agent.chatter import ChatterService
 from wechat_group_bot.agent.evolve import Evolver
-from wechat_group_bot.agent.qa import AnswerService
+from wechat_group_bot.agent.qa import ANSWERED, AnswerService
 from wechat_group_bot.agent.welcome import WelcomeService
 from wechat_group_bot.config import Config, KeywordRule
 from wechat_group_bot.core.dispatcher import route
@@ -103,7 +103,9 @@ class Runner:
     def _handle(self, message: NewMessage, now: float) -> None:
         decision = route(message, self._cfg)
         if decision.kind == "qa":
-            self._qa.answer(message, decision.question, self._context_for(message), now)
+            # 回复发出去之后打开对话窗口：提问者紧接着的追问不需要 @ 也会得到回复
+            if self._qa.answer(message, decision.question, self._context_for(message), now) == ANSWERED:
+                self._open_window(message.group_id)
         elif decision.kind == "keyword":
             self._handle_keyword(message, decision.rule, now)
         elif decision.kind == "welcome":
@@ -159,6 +161,13 @@ class Runner:
         if self._qa.send_reply(message.group_id, text) == "sent":
             self._db.mark_keyword_replied(hit_id, self._clock())
             log.info("[runner] keyword_replied group_id=%s rule_id=%s", message.group_id, rule.id)
+            # 关键词回复与问答回复一样，发出之后打开对话窗口
+            self._open_window(message.group_id)
+
+    def _open_window(self, group_id: str) -> None:
+        """回复发出之后打开这个群的对话窗口；没有接入活跃服务（chatter 为 None）时什么都不做。"""
+        if self._chatter is not None:
+            self._chatter.open_window(group_id, self._clock())
 
     def _maybe_chatter(self) -> None:
         """这一轮的消息处理完之后，逐个检查是否到了主动发言的时机。

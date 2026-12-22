@@ -1,5 +1,6 @@
 """主动活跃模式：群里有新聊天时按固定节奏主动发几句话，并在随后的对话窗口里直接回复群成员的消息。
 
+对话窗口在主动发言、问答回复或关键词回复发出之后打开（见 ChatterService.open_window）。
 活跃消息与窗口内回复共用一个独立的限流器（每小时上限取 chatter.max_per_hour），不占用问答的额度；
 结果写入 qa_log，但状态都不是 answered，所以不会被风格进化当作问答样本。
 """
@@ -186,18 +187,33 @@ class ChatterService:
             sent += 1
         finished = self._clock()
         window_end = None
-        if sent and not self._limiter.in_quiet_hours(finished):
-            # 对话窗口从最后一条消息发出后开始计时，回复条数从 0 重新计算。
-            # 发言途中进入免打扰时段的不打开窗口：免打扰时段内本来就不会回复，留下窗口只会多出一串「因免打扰跳过」的记录
-            self._db.set_setting(_setting_key("window_replies", group_id), "0")
-            window_end = finished + self._cfg.chatter_listen_seconds
-            self._db.set_setting(_setting_key("window_end", group_id), str(window_end))
+        if sent:
+            # 对话窗口从最后一条消息发出后开始计时，回复条数从 0 重新计算
+            window_end = self.open_window(group_id, finished)
         log.info("[chatter] burst group_id=%s sent=%s window_end=%s", group_id, sent, window_end)
         return sent > 0
 
     # ---- 对话窗口 ----
+    def open_window(self, group_id: str, now: float) -> float | None:
+        """为这个群打开一个对话窗口，返回窗口的截止时间；免打扰时段内不打开，返回 None。
+
+        主动发言、问答回复和关键词回复发出去之后都会调用：紧接着的消息往往是对这条回复的追问，
+        窗口内的普通消息不需要 @ 也会得到回复。窗口从 now 起持续 listen_seconds 秒，回复条数从 0 计；
+        这个群已有的窗口截止得更晚时保留原来的截止时间（只延长、不缩短）。
+        发言途中进入免打扰时段的不打开窗口：免打扰时段内本来就不会回复，留下窗口只会多出一串「因免打扰跳过」的记录。
+        """
+        if self._limiter.in_quiet_hours(now):
+            return None
+        end = now + self._cfg.chatter_listen_seconds
+        current = self._db.get_setting(_setting_key("window_end", group_id))
+        if current is not None:
+            end = max(end, float(current))
+        self._db.set_setting(_setting_key("window_replies", group_id), "0")
+        self._db.set_setting(_setting_key("window_end", group_id), str(end))
+        return end
+
     def in_window(self, group_id: str, now: float) -> bool:
-        """这个群此刻是否处于对话窗口内（主动发言后的 listen_seconds 秒之内）。
+        """这个群此刻是否处于对话窗口内（主动发言、问答回复或关键词回复之后的 listen_seconds 秒之内）。
 
         关闭主动活跃后恒为 False：重启前留下的、还没结束的对话窗口不再让智能体回复。
         """

@@ -71,7 +71,7 @@ keywords:
 除了被 @ 才回答，智能体还会主动参与群聊（`config.yaml` 的 `chatter` 段，默认开启）：
 
 - **节奏**：每个白名单群独立计时，每隔 `chatter.interval_minutes`（默认 5 分钟）检查一次，首个周期从程序启动时算起（重启后重新开始计）。到点检查时，这段时间里群里有其他成员发的新消息，智能体才以这些聊天为场景，按当前人设和说话风格生成 `chatter.messages_per_burst`（默认 2 条，最多 3 条）条简短消息，按 `chatter.burst_gap_seconds`（默认 8 秒）的间隔发出；没有新消息的群不发言，等到下一个周期再检查。停机期间积压的旧消息不算新消息，也不会让智能体在重启后立即发言。
-- **对话窗口**：主动发言之后，该群进入持续 `chatter.listen_seconds`（默认 60 秒）的对话窗口：窗口内群成员的每条文字消息都会得到回复，不需要 @，一个窗口最多回复 `chatter.max_replies_per_window`（默认 3）条。窗口结束后恢复为只响应 @ 与关键词。
+- **对话窗口**：主动发言之后，该群进入持续 `chatter.listen_seconds`（默认 60 秒）的对话窗口；被 @ 的提问得到回答、或关键词命中得到回复之后，同样进入对话窗口。窗口内群成员的每条文字消息都会得到回复，不需要 @，一个窗口最多回复 `chatter.max_replies_per_window`（默认 3）条。窗口结束后恢复为只响应 @ 与关键词。
 - **额度**：主动发言与窗口内的回复共用每个群每小时 `chatter.max_per_hour`（默认 6 条）的上限，这份额度独立于问答的 `limit.per_group_hourly`，互不占用；免打扰时段（`limit.quiet_hours`）内既不主动发言，也不回复窗口内的消息。
 - **发言要求**：可以在 `chatter.instruction` 里调整。场景取该群最近 `qa.context_messages` 条群聊样本，样本里的发言人只有编号，不出现昵称。
 - 把 `chatter.enabled` 设为 `false` 可以关闭。

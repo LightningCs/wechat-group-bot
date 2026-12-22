@@ -36,6 +36,17 @@ chatter:
   max_replies_per_window: 3     # 一个对话窗口内最多回复的条数
   max_per_hour: 6               # 每个群每小时主动发言与窗口内回复合计的上限；独立于 limit.per_group_hourly，不占用问答的额度
   instruction: "贴合群里最近聊的话题，简短自然，不要刷屏，不点名、不使用 @"   # 对主动发言的额外要求，不能留空
+# 表情包：把 GIF、PNG 等图片放进下面的目录，程序定期扫描并用看图模型为每张图生成一句描述，
+# 回复时由模型从这些表情里挑选合适的，随回复一起发到群里（以图片消息发送）。库是空的时候，行为与没有此功能时一致。
+stickers:
+  enabled: true
+  dir: "data/stickers"          # 表情包目录；需要支持看图的模型（llm.vision_model 或 llm.model）
+  scan_interval_minutes: 10      # 扫描目录、为新文件建立索引的间隔（分钟）；程序启动时也会扫描一次
+  max_candidates: 60             # 最多向模型提供多少个表情供挑选
+  max_per_reply: 1               # 每条回复最多附带几张表情
+  # 识别群成员发的表情包（实验性，默认关闭）：打开后，提问之前紧挨着的表情包会被截图并随问题交给模型。
+  # 截图需要操作微信窗口，只有该表情仍是这个群的最新消息时才能成功；失败时照常只回答文字
+  recognize_received: false
 llm:
   base_url: "http://127.0.0.1:3425/v1"
   model: "auto/deepseek-v4.1-flash-1214"

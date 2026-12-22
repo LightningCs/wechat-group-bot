@@ -1,12 +1,14 @@
 """SQLite 访问层。
 
-记录游标、问答、关键词命中、风格档案版本、群聊样本与设置；所有时间字段都是 epoch 秒。
+记录游标、问答、关键词命中、风格档案版本、群聊样本、表情包索引与设置；所有时间字段都是 epoch 秒。
 风格档案的「当前生效版本」保存在 settings 表里，每次组装提示词时都会读取，
 因此回退风格后不需要重启进程。
 """
 from __future__ import annotations
 
+import json
 import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
 
 SCHEMA = """
@@ -50,6 +52,16 @@ CREATE TABLE IF NOT EXISTS chat_sample (
     sender_alias TEXT NOT NULL,
     text         TEXT NOT NULL,
     msg_time     REAL NOT NULL,
+    created_at   REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sticker (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_name    TEXT UNIQUE NOT NULL,
+    description  TEXT NOT NULL DEFAULT '',
+    tags         TEXT NOT NULL DEFAULT '[]',
+    width        INTEGER NOT NULL,
+    height       INTEGER NOT NULL,
+    is_animated  INTEGER NOT NULL DEFAULT 0,
     created_at   REAL NOT NULL
 );
 """
@@ -273,6 +285,70 @@ class Database:
             "SELECT COUNT(*) FROM chat_sample WHERE created_at >= ?", (since,)
         ).fetchone()
         return int(row[0])
+
+    # ---- 表情包库 ----
+    # description 为空表示这张图还没得到描述（看图模型调用失败或返回的内容不合法），等待下次扫描重试
+    def add_sticker(self, file_name: str, description: str, tags: Iterable[str], width: int, height: int,
+                    is_animated: int, now: float) -> int:
+        """登记一张表情图，返回编号。file_name 在表里唯一：同一个文件只对应一条记录。"""
+        cur = self._conn.execute(
+            "INSERT INTO sticker (file_name, description, tags, width, height, is_animated, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (file_name, description, json.dumps(list(tags), ensure_ascii=False), width, height, is_animated, now),
+        )
+        self._conn.commit()
+        return int(cur.lastrowid)
+
+    def get_sticker(self, sticker_id: int) -> dict | None:
+        """按编号取一条表情记录；没有这个编号时返回 None。"""
+        row = self._conn.execute("SELECT * FROM sticker WHERE id = ?", (sticker_id,)).fetchone()
+        return self._sticker_row(row) if row else None
+
+    def list_stickers(self) -> list[dict]:
+        """全部表情记录（含还没得到描述的），按编号升序。"""
+        rows = self._conn.execute("SELECT * FROM sticker ORDER BY id").fetchall()
+        return [self._sticker_row(row) for row in rows]
+
+    def sticker_file_names(self) -> set[str]:
+        """已经建立索引（有描述）的文件名：扫描目录时用它们判断哪些文件不必再处理。"""
+        rows = self._conn.execute("SELECT file_name FROM sticker WHERE description != ''").fetchall()
+        return {row[0] for row in rows}
+
+    def update_sticker(self, sticker_id: int, description: str, tags: Iterable[str]) -> None:
+        """写入一张表情的描述与标签；文件名、尺寸与登记时间不变。"""
+        self._conn.execute(
+            "UPDATE sticker SET description = ?, tags = ? WHERE id = ?",
+            (description, json.dumps(list(tags), ensure_ascii=False), sticker_id),
+        )
+        self._conn.commit()
+
+    def delete_sticker(self, sticker_id: int) -> bool:
+        """删除一条表情记录；编号不存在时什么也不做，返回 False。"""
+        cur = self._conn.execute("DELETE FROM sticker WHERE id = ?", (sticker_id,))
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def prune_stickers(self, present: Iterable[str]) -> int:
+        """删除文件已经不在目录里的表情记录（present 是目录里现有的文件名），返回删除的条数。
+
+        文件被删后记录若还留着，模型仍会在清单里看到这张表情，发送时却找不到文件。
+        """
+        present = set(present)
+        if present:
+            cur = self._conn.execute(
+                f"DELETE FROM sticker WHERE file_name NOT IN ({', '.join('?' for _ in present)})", tuple(present))
+        else:
+            # 目录里一个文件都没有：SQL 的 NOT IN () 不合法，直接清空
+            cur = self._conn.execute("DELETE FROM sticker")
+        self._conn.commit()
+        return cur.rowcount
+
+    @staticmethod
+    def _sticker_row(row: sqlite3.Row) -> dict:
+        """把一行记录转成字典，标签从 JSON 文本还原成列表。"""
+        data = dict(row)
+        data["tags"] = json.loads(data["tags"] or "[]")
+        return data
 
     def prune(self, chat_days: int, hit_days: int, qa_days: int, now: float) -> None:
         """删除超过各自保留期的群聊样本、关键词命中与问答记录；保留天数为 0 表示全部删除。"""

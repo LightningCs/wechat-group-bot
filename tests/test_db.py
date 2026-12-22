@@ -128,3 +128,51 @@ def test_prune_deletes_expired_qa_logs_regardless_of_status(db):
     db.prune(chat_days=0, hit_days=0, qa_days=1, now=100 + 86400)
     rows = db._conn.execute("SELECT question FROM qa_log ORDER BY id").fetchall()
     assert [row[0] for row in rows] == ["保留期边界上的问", "新问"]
+
+
+# ---- 表情包库 ----
+
+def test_sticker_rows_roundtrip_and_are_listed_in_id_order(db):
+    first = db.add_sticker("a.png", "一只猫", ["猫", "开心"], width=200, height=100, is_animated=0, now=100)
+    second = db.add_sticker("b.gif", "跳舞的狗", ["狗"], width=120, height=80, is_animated=1, now=101)
+    assert (first, second) == (1, 2)
+    row = db.get_sticker(second)
+    assert (row["file_name"], row["description"], row["tags"]) == ("b.gif", "跳舞的狗", ["狗"])
+    assert (row["width"], row["height"], row["is_animated"], row["created_at"]) == (120, 80, 1, 101.0)
+    assert db.get_sticker(999) is None
+    assert [r["id"] for r in db.list_stickers()] == [1, 2]
+    # 标签以列表的形式读写；没有标签时是空列表
+    assert db.get_sticker(first)["tags"] == ["猫", "开心"]
+    assert db.add_sticker("c.png", "没有标签", [], 10, 10, 0, 102) == 3
+    assert db.get_sticker(3)["tags"] == []
+
+
+def test_sticker_file_names_only_cover_indexed_stickers(db):
+    # description 为空表示这张图还没得到描述（等待重试）：它不算已建立索引，也不出现在已索引的文件名里
+    db.add_sticker("a.png", "一只猫", ["猫"], 10, 10, 0, 100)
+    db.add_sticker("b.gif", "", [], 10, 10, 1, 101)
+    assert db.sticker_file_names() == {"a.png"}
+
+
+def test_update_and_delete_sticker(db):
+    sticker_id = db.add_sticker("a.gif", "", [], 10, 10, 1, 100)
+    db.update_sticker(sticker_id, "跳舞的猫", ["猫", "跳舞"])
+    row = db.get_sticker(sticker_id)
+    assert (row["description"], row["tags"]) == ("跳舞的猫", ["猫", "跳舞"])
+    # 更新只改描述与标签；文件名、尺寸与建立时间保持不变
+    assert (row["file_name"], row["created_at"]) == ("a.gif", 100.0)
+    assert db.delete_sticker(sticker_id) is True
+    assert db.get_sticker(sticker_id) is None and db.list_stickers() == []
+    assert db.delete_sticker(sticker_id) is False  # 已经删过的编号再删一次：什么也没发生
+
+
+def test_prune_stickers_removes_rows_whose_file_is_gone(db):
+    # 表情文件被人从目录里删掉后，索引也要跟着清掉：否则模型仍会在清单里看到它，发送时却找不到文件
+    db.add_sticker("a.gif", "猫", ["猫"], 10, 10, 1, 100)
+    db.add_sticker("b.png", "狗", ["狗"], 10, 10, 0, 101)
+    db.add_sticker("c.png", "兔", ["兔"], 10, 10, 0, 102)
+    assert db.prune_stickers({"b.png", "c.png", "说明.txt"}) == 1
+    assert [r["file_name"] for r in db.list_stickers()] == ["b.png", "c.png"]
+    # 目录里一个文件都没有时（全被删了），索引全部清空
+    assert db.prune_stickers(set()) == 2
+    assert db.list_stickers() == []

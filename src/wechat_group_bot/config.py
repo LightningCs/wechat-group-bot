@@ -29,6 +29,11 @@ DEFAULT_CHATTER_LISTEN_SECONDS = 60
 DEFAULT_CHATTER_MAX_REPLIES_PER_WINDOW = 3
 DEFAULT_CHATTER_MAX_PER_HOUR = 6
 DEFAULT_CHATTER_INSTRUCTION = "贴合群里最近聊的话题，简短自然，不要刷屏，不点名、不使用 @"
+DEFAULT_STICKERS_DIR = "data/stickers"
+DEFAULT_STICKERS_SCAN_INTERVAL_MINUTES = 10
+# 交给模型的清单最多列这么多张表情：清单越长，提示词越长，模型也越难挑
+DEFAULT_STICKERS_MAX_CANDIDATES = 60
+DEFAULT_STICKERS_MAX_PER_REPLY = 1
 
 
 class ConfigError(ValueError):
@@ -81,6 +86,12 @@ class Config:
     chatter_max_replies_per_window: int
     chatter_max_per_hour: int
     chatter_instruction: str
+    stickers_enabled: bool
+    stickers_dir: str
+    stickers_scan_interval_minutes: int
+    stickers_max_candidates: int
+    stickers_max_per_reply: int
+    stickers_recognize_received: bool
     groups: tuple[str, ...]
     keywords: tuple[KeywordRule, ...]
     llm_base_url: str
@@ -280,6 +291,34 @@ def _parse_quiet_hours(text: str) -> tuple[int, int]:
     return start, end
 
 
+def _load_stickers(raw: Any) -> dict[str, Any]:
+    """stickers 段：表情包库的开关、目录、扫描间隔，以及清单与发送数量的上限。
+
+    返回的字典以 Config 的同名字段为键，构造 Config 时直接展开。
+    """
+    section = ("stickers",)
+    directory = _get_opt(raw, (*section, "dir"), DEFAULT_STICKERS_DIR)
+    if not isinstance(directory, str) or not directory.strip():
+        # 目录留空时扫描会落到当前目录，把程序自己的文件都当成表情图片去尝试
+        raise ConfigError(f"stickers.dir: 应为非空的目录路径，实际为 {directory!r}")
+    return {
+        "stickers_enabled": _parse_bool(_get_opt(raw, (*section, "enabled"), True), "stickers.enabled"),
+        "stickers_dir": directory.strip(),
+        "stickers_scan_interval_minutes": _parse_positive_int(
+            _get_opt(raw, (*section, "scan_interval_minutes"), DEFAULT_STICKERS_SCAN_INTERVAL_MINUTES),
+            "stickers.scan_interval_minutes"),
+        "stickers_max_candidates": _parse_positive_int(
+            _get_opt(raw, (*section, "max_candidates"), DEFAULT_STICKERS_MAX_CANDIDATES),
+            "stickers.max_candidates"),
+        "stickers_max_per_reply": _parse_positive_int(
+            _get_opt(raw, (*section, "max_per_reply"), DEFAULT_STICKERS_MAX_PER_REPLY),
+            "stickers.max_per_reply"),
+        # 识别收到的表情包要操作微信窗口截图，是实验性功能：默认关闭
+        "stickers_recognize_received": _parse_bool(
+            _get_opt(raw, (*section, "recognize_received"), False), "stickers.recognize_received"),
+    }
+
+
 def _load_rules(raw: Any) -> tuple[KeywordRule, ...]:
     rules: list[KeywordRule] = []
     seen: set[str] = set()
@@ -355,6 +394,7 @@ def load_config(path: str | Path) -> Config:
         raise ConfigError("storage.media_dir: 不能为空")
     welcome_enabled, welcome_cooldown, welcome_instruction = _load_welcome(raw)
     chatter = _load_chatter(raw)
+    stickers = _load_stickers(raw)
     return Config(
         nickname=nickname,
         account=account,
@@ -399,6 +439,7 @@ def load_config(path: str | Path) -> Config:
         welcome_cooldown_minutes=welcome_cooldown,
         welcome_instruction=welcome_instruction,
         **chatter,
+        **stickers,
         chat_sample_retention_days=int(_get_opt(raw, ("storage", "chat_sample_retention_days"), 30)),
         keyword_hit_retention_days=int(_get_opt(raw, ("storage", "keyword_hit_retention_days"), 30)),
         qa_retention_days=_parse_non_negative_int(

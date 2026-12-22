@@ -380,3 +380,63 @@ def test_empty_or_non_text_chatter_instruction_is_rejected(tmp_path, value):
     data["chatter"] = {"instruction": value}
     with pytest.raises(ConfigError, match="chatter.instruction"):
         load_config(_write(tmp_path, data))
+
+
+# ---- 表情包 ----
+
+STICKER_FIELDS = ("enabled", "dir", "scan_interval_minutes", "max_candidates", "max_per_reply",
+                  "recognize_received")
+
+
+def test_sticker_settings_have_defaults_and_can_be_overridden(tmp_path):
+    cfg = load_config(_write(tmp_path, _base()))
+    assert (cfg.stickers_enabled, cfg.stickers_dir, cfg.stickers_scan_interval_minutes,
+            cfg.stickers_max_candidates, cfg.stickers_max_per_reply,
+            cfg.stickers_recognize_received) == (True, "data/stickers", 10, 60, 1, False)
+    data = _base()
+    data["stickers"] = {"enabled": False, "dir": "data/我的表情", "scan_interval_minutes": 30,
+                        "max_candidates": 20, "max_per_reply": 2, "recognize_received": True}
+    cfg = load_config(_write(tmp_path, data))
+    assert (cfg.stickers_enabled, cfg.stickers_dir, cfg.stickers_scan_interval_minutes,
+            cfg.stickers_max_candidates, cfg.stickers_max_per_reply,
+            cfg.stickers_recognize_received) == (False, "data/我的表情", 30, 20, 2, True)
+
+
+def test_empty_sticker_values_fall_back_to_defaults(tmp_path):
+    # 与其他配置段一致：YAML 里留空（null）的项等同于没写，不能把 None 带进运行时
+    data = _base()
+    data["stickers"] = {field: None for field in STICKER_FIELDS}
+    cfg = load_config(_write(tmp_path, data))
+    assert (cfg.stickers_enabled, cfg.stickers_dir, cfg.stickers_scan_interval_minutes,
+            cfg.stickers_max_candidates, cfg.stickers_max_per_reply,
+            cfg.stickers_recognize_received) == (True, "data/stickers", 10, 60, 1, False)
+
+
+@pytest.mark.parametrize("field", ["scan_interval_minutes", "max_candidates", "max_per_reply"])
+@pytest.mark.parametrize("value", [0, -1, 1.5, "abc", True])
+def test_sticker_counts_and_intervals_must_be_positive_integers(tmp_path, field, value):
+    # 扫描间隔为 0 时每一轮轮询都会重新扫描目录；条数为 0 时表情包永远发不出去；带小数的值会被 int() 悄悄截断
+    data = _base()
+    data["stickers"] = {field: value}
+    with pytest.raises(ConfigError, match=f"stickers.{field}"):
+        load_config(_write(tmp_path, data))
+
+
+@pytest.mark.parametrize("field", ["enabled", "recognize_received"])
+@pytest.mark.parametrize("value", ["false", "true", 1, 0, "yes"])
+def test_sticker_switches_must_be_booleans(tmp_path, field, value):
+    # 开关只认真正的布尔值：带引号的 "false" 若按真值处理会被当成「开启」，
+    # 用户以为关闭了识别收到的表情包，程序却照样去操作微信窗口截图
+    data = _base()
+    data["stickers"] = {field: value}
+    with pytest.raises(ConfigError, match=f"stickers.{field}"):
+        load_config(_write(tmp_path, data))
+
+
+@pytest.mark.parametrize("value", ["", "  ", 123, ["data/stickers"]])
+def test_empty_or_non_text_sticker_dir_is_rejected(tmp_path, value):
+    # 表情包目录留空或不是字符串时，扫描会落到当前目录（或直接出错），启动时就要拦下
+    data = _base()
+    data["stickers"] = {"dir": value}
+    with pytest.raises(ConfigError, match="stickers.dir"):
+        load_config(_write(tmp_path, data))

@@ -1,0 +1,72 @@
+# 复制为 config.yaml 后按实际情况修改；config.yaml 不提交到 git
+bot:
+  nickname: "小助手"            # 智能体在群里显示的名称（@ 时使用）
+  account: ""                 # 作为智能体的账号目录名（用 check 命令查看）；多个微信同时登录时必须填写，留空则自动识别
+  nicknames_by_group: {}       # 按群 ID 覆盖昵称，例如 {"123@chatroom": "群里的名字"}
+qa:
+  prefixes: ["问 ", "/ai"]     # 除 @ 以外的触发前缀
+  mention_asker: false          # 回复开头是否加「@提问者」；默认不加，避免误 @ 到其他人
+  context_messages: 10
+  anonymize_context: false
+  max_question_age_minutes: 10
+  max_reply_chars: 800
+  # 提问附带附件：在提问之前的最近 attachment_lookback_messages 条消息里，查找距提问不超过
+  # attachment_max_age_minutes 分钟的图片与文件，各取最近的一个，随问题一起交给模型
+  attachment_lookback_messages: 3
+  attachment_max_age_minutes: 5
+  attachment_max_chars: 8000      # 文件最多附带开头多少个字；支持 txt、md、csv、json、pdf、docx
+# 白名单群 ID，用 `groups list` 查询。
+# 发消息时程序按群名打开微信会话：群名由群 ID 从微信的群列表里查出（即 `groups list` 显示的群名），
+# 查不到群名时才退回用群 ID；所以这里只填群 ID，不需要填群名
+groups: ["12345@chatroom"]
+keywords: []                   # 规则格式见设计文档第 10 节
+# 新成员欢迎：群里出现入群通知（被邀请加入、扫码加入）时，由模型按人设生成一两句欢迎语；欢迎语一律不点名、不使用 @
+welcome:
+  enabled: true
+  cooldown_minutes: 10         # 同一个群两次欢迎之间的最小间隔（分钟）；0 表示不设冷却，仍受限流约束
+  instruction: "简短友好，一两句话，介绍自己能帮忙做什么"   # 对欢迎语的额外要求，不能留空
+# 主动活跃模式：群里有人在聊天时，智能体每隔一段时间主动发几句话；发完后的一段时间内，群成员的消息不需要 @ 也会得到回复。
+# 主动发言会提高账号被微信风控的可能性；群越冷清，主动发言越显得突兀，建议只在较活跃的群开启。
+chatter:
+  enabled: true
+  interval_minutes: 5           # 同一个群两次主动发言之间的最小间隔（分钟）；间隔到了但群里没有新消息时不发言
+  messages_per_burst: 2         # 每次主动发送的消息条数，范围 1–3
+  burst_gap_seconds: 8          # 同一次主动发送中，相邻两条消息之间的间隔（秒）
+  listen_seconds: 60            # 对话窗口时长（秒）：主动发言后这段时间内，群成员的每条文字消息都会得到回复
+  max_replies_per_window: 3     # 一个对话窗口内最多回复的条数
+  max_per_hour: 6               # 每个群每小时主动发言与窗口内回复合计的上限；独立于 limit.per_group_hourly，不占用问答的额度
+  instruction: "贴合群里最近聊的话题，简短自然，不要刷屏，不点名、不使用 @"   # 对主动发言的额外要求，不能留空
+llm:
+  base_url: "http://127.0.0.1:3425/v1"
+  model: "auto/deepseek-v4.1-flash-1214"
+  # 带图片的提问使用的模型（需要支持看图）；留空时使用上面的 model
+  vision_model: ""
+  timeout_seconds: 60
+  api_key: ""
+evolve:
+  # 自动进化的触发时刻（cron 表达式，按本地时间）：过了最近一个触发时刻就进化一次，没有新增样本时跳过。
+  # 表达式里含有 *，必须加引号。示例：
+  #   "0 * * * *"     每小时
+  #   "30 2 * * *"    每天 02:30
+  #   "*/10 * * * *"  每 10 分钟
+  cron: "0 * * * *"
+  chat_samples: 200
+  qa_samples: 50
+  keep_versions: 10
+persona:
+  system_prompt_base: |
+    你是「小助手」，一个友好、可靠的群聊助手。
+    只回答与群主题相关或日常能回答的问题；涉及隐私、违法违规的内容一律拒绝。
+limit:
+  per_group_hourly: 5
+  per_group_per_minute: 1
+  min_interval_seconds: [20, 60]
+  quiet_hours: "23:00-08:00"
+storage:
+  path: "data/bot.db"
+  media_dir: "data/media"         # 提问附带的图片、文件下载到这里
+  chat_sample_retention_days: 30
+  keyword_hit_retention_days: 30
+  qa_retention_days: 90         # 问答记录保留天数，每次风格进化结束时清理过期的记录
+log:
+  path: "logs/bot.log"

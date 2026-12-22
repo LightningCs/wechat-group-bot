@@ -1,0 +1,27 @@
+[project]
+name = "wechat-group-bot"
+version = "0.1.0"
+description = "微信群智能体：被 @ 问答、关键词监控回复、说话风格自动进化"
+requires-python = ">=3.12"
+dependencies = [
+  "wechatauto-replica>=1.3.0.12",
+  "openai>=1.0",
+  "pyyaml>=6.0",
+  "croniter>=6.0",
+  "pypdf>=7.4.2",
+  "pillow>=10.0",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wechat_group_bot"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

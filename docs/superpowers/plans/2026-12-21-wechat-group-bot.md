@@ -48,6 +48,7 @@
 
 **Files:**
 - Create: `pyproject.toml`, `.gitignore`, `config.example.yaml`, `src/wechat_group_bot/__init__.py`, `tests/__init__.py`
+- Generate: `.python-version`（由 `uv python pin 3.12` 生成）
 
 - [ ] **Step 1: 创建 `pyproject.toml`**
 
@@ -140,6 +141,8 @@ log:
 
 - [ ] **Step 5: 初始化环境并验证**
 
+Run: `uv python pin 3.12`
+Expected: 生成 `.python-version`。依赖库 `wechatauto-replica` 只在 Python 3.12 上做过验证，固定解释器版本可避免 uv 自动选用更新的 Python。
 Run: `uv sync`
 Expected: 生成 `.venv` 并安装依赖，无报错。
 Run: `uv run python -c "import wechat_group_bot, wechatauto; print('ok')"`
@@ -148,7 +151,7 @@ Expected: 输出 `ok`。
 - [ ] **Step 6: Commit**
 
 ```bash
-git add pyproject.toml uv.lock .gitignore config.example.yaml src tests
+git add pyproject.toml uv.lock .python-version .gitignore config.example.yaml src tests
 git commit -m "chore: 项目骨架与依赖"
 ```
 
@@ -209,6 +212,7 @@ def test_nickname_can_be_overridden_per_group(tmp_path):
     (lambda d: d.pop("groups"), "groups"),
     (lambda d: d["groups"].append("bad"), "groups"),
     (lambda d: d["bot"].pop("nickname"), "bot.nickname"),
+    (lambda d: d["bot"].__setitem__("nickname", " "), "bot.nickname"),
     (lambda d: d["llm"].pop("model"), "llm.model"),
 ])
 def test_invalid_config_reports_field(tmp_path, mutate, field):
@@ -446,6 +450,10 @@ def _load_rules(raw: Any) -> tuple[KeywordRule, ...]:
 def load_config(path: str | Path) -> Config:
     with open(path, encoding="utf-8") as fh:
         raw = yaml.safe_load(fh) or {}
+    nickname = str(_get(raw, "bot", "nickname")).strip()
+    if not nickname:
+        # 空昵称会让触发词退化成单独的「@」，任何带 @ 的消息都会被当成提问
+        raise ConfigError("bot.nickname: 不能为空")
     groups_raw = _get(raw, "groups")
     if not isinstance(groups_raw, list) or not groups_raw:
         raise ConfigError("groups: 不能为空")
@@ -461,7 +469,7 @@ def load_config(path: str | Path) -> Config:
         raise ConfigError("evolve.keep_versions: 必须 ≥ 1")
     start, end = _parse_quiet_hours(_get_opt(raw, ("limit", "quiet_hours"), "23:00-08:00"))
     return Config(
-        nickname=str(_get(raw, "bot", "nickname")),
+        nickname=nickname,
         nicknames_by_group={str(k): str(v) for k, v in (_get_opt(raw, ("bot", "nicknames_by_group"), {}) or {}).items()},
         prefixes=tuple(str(p) for p in _get_opt(raw, ("qa", "prefixes"), [])),
         mention_asker=bool(_get_opt(raw, ("qa", "mention_asker"), True)),
@@ -498,7 +506,7 @@ def load_config(path: str | Path) -> Config:
 - [ ] **Step 5: 运行测试确认通过**
 
 Run: `uv run pytest tests/test_config.py -v`
-Expected: 8 个测试全部 PASS。
+Expected: 9 个测试全部 PASS。
 
 - [ ] **Step 6: Commit**
 
@@ -955,7 +963,6 @@ def strip_code_fence(text: str) -> str:
 from __future__ import annotations
 
 import random
-import time
 from collections import defaultdict, deque
 from datetime import datetime
 from typing import Callable
@@ -964,10 +971,10 @@ from wechat_group_bot.config import Config
 
 
 class RateLimiter:
-    def __init__(self, cfg: Config, clock: Callable[[], float] = time.time,
-                 randrange: Callable[[int, int], int] = random.randint):
+    """所有时间都由调用方显式传入（便于用假时钟测试），本类不自行读取系统时间。"""
+
+    def __init__(self, cfg: Config, randrange: Callable[[int, int], int] = random.randint):
         self._cfg = cfg
-        self._clock = clock
         self._randrange = randrange
         self._sent: dict[str, deque[float]] = defaultdict(deque)
 
@@ -1233,7 +1240,7 @@ git commit -m "feat: 触发判断、关键词匹配与消息路由"
 
 **Files:**
 - Create: `src/wechat_group_bot/adapter/__init__.py`（空文件）, `src/wechat_group_bot/adapter/base.py`, `src/wechat_group_bot/adapter/fake.py`, `src/wechat_group_bot/agent/__init__.py`（空文件）, `src/wechat_group_bot/agent/persona.py`
-- Test: `tests/test_persona.py`
+- Test: `tests/test_persona.py`, `tests/test_fake_adapter.py`
 
 - [ ] **Step 1: 写失败测试**
 
@@ -1495,11 +1502,36 @@ def build_context_messages(messages: list[NewMessage], anonymize: bool) -> list[
 Run: `uv run pytest tests/test_persona.py -v`
 Expected: 3 个测试全部 PASS。
 
+Run: `uv run pytest tests/test_fake_adapter.py -v`
+Expected: 1 个测试 PASS（假接入层被后续任务的测试依赖，需要有自己的测试）。
+
 - [ ] **Step 6: Commit**
 
 ```bash
-git add src/wechat_group_bot/adapter src/wechat_group_bot/agent tests/test_persona.py
+git add src/wechat_group_bot/adapter src/wechat_group_bot/agent tests/test_persona.py tests/test_fake_adapter.py
 git commit -m "feat: 接入层接口、假接入层与风格档案"
+```
+
+`tests/test_fake_adapter.py` 内容：
+
+```python
+"""假接入层自身的行为测试：后续任务的测试都依赖它，先保证它本身是正确的。"""
+from tests.helpers import msg
+from wechat_group_bot.adapter.fake import FakeAdapter
+from wechat_group_bot.models import GroupInfo
+
+
+def test_fake_adapter_behaviour():
+    adapter = FakeAdapter()
+    adapter.add(msg("三", seq=3), msg("一", seq=1), msg("二", seq=2))
+    assert adapter.list_groups() == [GroupInfo("1@chatroom", "群1@chatroom")]
+    assert [m.sort_seq for m in adapter.recent_messages("1@chatroom", 2)] == [2, 3]
+    assert [m.sort_seq for m in adapter.messages_after("1@chatroom", 1, 10)] == [2, 3]
+    assert adapter.recent_messages("1@chatroom", 0) == []
+    assert adapter.send_text("1@chatroom", "hi").ok
+    assert adapter.sent == [("1@chatroom", "hi")]
+    adapter.send_should_fail = True
+    assert not adapter.send_text("1@chatroom", "again").ok
 ```
 
 ---
@@ -1556,7 +1588,7 @@ def env(tmp_path, db):
     clock = [TEST_NOW]
     adapter = FakeAdapter()
     llm = FakeLLM("这是回答")
-    limiter = RateLimiter(cfg, clock=lambda: clock[0], randrange=lambda lo, hi: 0)
+    limiter = RateLimiter(cfg, randrange=lambda lo, hi: 0)
     service = AnswerService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None)
     return SimpleNamespace(cfg=cfg, clock=clock, adapter=adapter, llm=llm, service=service, db=db)
 
@@ -1614,7 +1646,7 @@ def test_quiet_hours_rechecked_right_before_send(tmp_path, db):
     def advance(seconds):  # 模拟发送前的随机等待把时间推进了 60 秒
         clock[0] += seconds
 
-    service = AnswerService(db, adapter, llm, cfg, RateLimiter(cfg, clock=lambda: clock[0]),
+    service = AnswerService(db, adapter, llm, cfg, RateLimiter(cfg),
                             clock=lambda: clock[0], sleep=advance)
     question = msg("@小助手 你好", msg_time=int(clock[0]) - 10)
     assert service.answer(question, "你好", [], now=clock[0]) == SKIPPED_QUIET
@@ -1922,9 +1954,7 @@ from __future__ import annotations
 
 import json
 import logging
-import time
 from datetime import datetime
-from typing import Callable
 
 from wechat_group_bot.agent.llm_client import LLMClient
 from wechat_group_bot.agent.persona import StyleProfile
@@ -1945,11 +1975,12 @@ EVOLVE_SYSTEM_PROMPT = (
 
 
 class Evolver:
-    def __init__(self, db: Database, llm: LLMClient, cfg: Config, clock: Callable[[], float] = time.time):
+    """所有时间都由调用方显式传入（便于用假时钟测试），本类不自行读取系统时间。"""
+
+    def __init__(self, db: Database, llm: LLMClient, cfg: Config):
         self._db = db
         self._llm = llm
         self._cfg = cfg
-        self._clock = clock
 
     def should_run(self, now: float) -> tuple[bool, str]:
         """三种触发：手动、累计新增问答达到阈值、到达每日时间（错过的在下次启动补跑）。"""
@@ -2089,9 +2120,9 @@ def make_env(tmp_path, db, keywords=KEYWORD_RULES, **overrides):
     clock = [TEST_NOW]
     adapter = FakeAdapter()
     llm = FakeLLM("回答")
-    limiter = RateLimiter(cfg, clock=lambda: clock[0], randrange=lambda lo, hi: 0)
+    limiter = RateLimiter(cfg, randrange=lambda lo, hi: 0)
     qa = AnswerService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None)
-    evolver = RecordingEvolver(db, llm, cfg, clock=lambda: clock[0])
+    evolver = RecordingEvolver(db, llm, cfg)
     runner = Runner(cfg, db, adapter, qa, evolver, clock=lambda: clock[0], sleep=lambda s: None)
     return SimpleNamespace(cfg=cfg, clock=clock, adapter=adapter, llm=llm, qa=qa,
                            evolver=evolver, runner=runner, db=db)
@@ -2169,6 +2200,22 @@ def test_evolution_runs_after_tick_when_requested(tmp_path, db):
     env.evolver.request_run(env.clock[0])
     env.runner.tick()
     assert env.evolver.run_calls == [env.clock[0]]
+
+
+def test_failing_message_does_not_stall_the_loop(tmp_path, db):
+    # 某条消息处理时抛异常：游标照常前进，下一轮不会再次处理它，也不影响后面的消息
+    env = make_env(tmp_path, db)
+    env.runner.startup()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    env.qa.answer = boom
+    env.adapter.add(msg("@小助手 一", seq=1), msg("普通消息", seq=2))
+    assert env.runner.tick() == 2
+    assert db.get_cursor("1@chatroom") == 2
+    assert db.count_chat_samples_since(0) == 1
+    assert env.runner.tick() == 0
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -2227,16 +2274,20 @@ class Runner:
 
     def tick(self) -> int:
         """处理一轮新消息，返回本轮处理的消息条数。"""
-        now = self._clock()
         handled = 0
         for group_id in self._cfg.groups:
             cursor = self._db.get_cursor(group_id) or 0
             messages = self._adapter.messages_after(group_id, cursor, self._cfg.poll_batch_size)
             for message in messages:
-                self._handle(message, now)
+                try:
+                    self._handle(message, self._clock())
+                except Exception:
+                    # 单条消息处理出错不能卡住整个群：记录后照常推进游标（每条消息最多处理一次）
+                    log.exception("[runner] handle_failed group_id=%s sort_seq=%s",
+                                  group_id, message.sort_seq)
                 self._db.set_cursor(group_id, message.sort_seq, self._clock())
                 handled += 1
-        self._maybe_evolve(now)
+        self._maybe_evolve(self._clock())
         return handled
 
     def run_forever(self) -> None:
@@ -2302,7 +2353,7 @@ class Runner:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `uv run pytest tests/test_runner.py -v`
-Expected: 6 个测试全部 PASS。
+Expected: 7 个测试全部 PASS。
 
 - [ ] **Step 5: Commit**
 
@@ -2323,6 +2374,7 @@ git commit -m "feat: 主循环"
 
 ```python
 # tests/test_adapter.py
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -2407,6 +2459,18 @@ def test_send_targets_group_name(adapter):
     adapter._quick_send = lambda text, who: sent_to.append(who) or SimpleNamespace(is_success=True)
     assert adapter.send_text("1@chatroom", "hi").ok
     assert sent_to == ["测试群"]
+
+
+def test_nickname_lookup_failure_degrades_with_warning(adapter, caplog):
+    # 取不到昵称时消息照常解析（退回显示 wxid），并留下可检索的告警日志
+    def raise_nickname(username):
+        raise RuntimeError("昵称查询失败")
+
+    adapter._db.get_nickname = raise_nickname
+    with caplog.at_level(logging.WARNING, logger="wechat_group_bot.adapter"):
+        message = adapter.recent_messages("1@chatroom", 1)[0]
+    assert message.sender_id == "wxid_b" and message.sender_name == ""
+    assert "nickname_lookup_failed" in caplog.text
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -2537,8 +2601,10 @@ class WechatautoReplicaAdapter:
         if sender_id not in self._names:
             try:
                 self._names[sender_id] = str(self._db.get_nickname(sender_id) or "")
-            except Exception:
-                # 取不到昵称不影响处理：上下文里会退回显示 wxid
+            except Exception as exc:
+                # 取不到昵称不影响处理：上下文里会退回显示 wxid，但降级必须留下日志
+                log.warning("[adapter] nickname_lookup_failed sender_id=%s error=%s: %s",
+                            sender_id, type(exc).__name__, exc)
                 self._names[sender_id] = ""
         return self._names[sender_id]
 ```
@@ -2546,7 +2612,7 @@ class WechatautoReplicaAdapter:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `uv run pytest tests/test_adapter.py -v`
-Expected: 5 个测试全部 PASS。
+Expected: 6 个测试全部 PASS。
 
 - [ ] **Step 5: 编写手工验证脚本 `scripts/verify_adapter.py`**
 
@@ -2898,7 +2964,7 @@ uv run python -m wechat_group_bot style evolve --now
 - [ ] **Step 2: 运行全部单元测试**
 
 Run: `uv run pytest -v`
-Expected: 全部 PASS（`test_config.py` 8 个、`test_db.py` 5 个、`test_ratelimit.py` 4 个、`test_core.py` 6 个、`test_persona.py` 3 个、`test_qa.py` 7 个、`test_evolve.py` 4 个、`test_runner.py` 6 个、`test_adapter.py` 5 个、`test_cli.py` 2 个，共 50 个）。
+Expected: 全部 PASS（`test_config.py` 9 个、`test_db.py` 5 个、`test_ratelimit.py` 4 个、`test_core.py` 6 个、`test_persona.py` 3 个、`test_fake_adapter.py` 1 个、`test_qa.py` 7 个、`test_evolve.py` 4 个、`test_runner.py` 7 个、`test_adapter.py` 6 个、`test_cli.py` 2 个，共 54 个）。
 
 - [ ] **Step 3: 端到端手工验证（需要一个只含闲置账号与主账号的测试群）**
 

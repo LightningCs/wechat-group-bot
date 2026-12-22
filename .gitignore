@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.codegraph/
+data/
+logs/
+config.yaml
+wechatauto_logs/

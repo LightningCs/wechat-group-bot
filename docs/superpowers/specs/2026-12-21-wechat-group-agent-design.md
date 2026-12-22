@@ -101,8 +101,9 @@ class WeChatAdapter(Protocol):
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
 | `bot.nickname` | 必填 | 智能体在群里显示的名称（@ 时使用的名字） |
+| `bot.account` | 空 | 作为智能体的微信账号目录名。多个微信同时登录时必须填写，否则自动识别可能绑定到错误的账号 |
 | `qa.prefixes` | `[]` | 除 @ 以外的触发前缀列表，例如 `["问 ", "/ai"]` |
-| `qa.mention_asker` | `true` | 回复时是否以 `@提问者 ` 开头 |
+| `qa.mention_asker` | `false` | 回复时是否以 `@提问者 ` 开头；默认不加，避免误 @ 到其他人 |
 | `qa.context_messages` | `10` | 回答时携带的最近群消息条数 |
 | `qa.anonymize_context` | `false` | 上下文中的成员昵称是否替换为编号 |
 | `qa.max_question_age_minutes` | `10` | 提问产生超过该时长后不再回答，避免补答停机期间的旧问题 |
@@ -114,8 +115,8 @@ class WeChatAdapter(Protocol):
 | `llm.model` | 必填 | 模型 ID |
 | `llm.timeout_seconds` | `60` | 单次调用超时 |
 | `llm.api_key` | 空 | 网关需要密钥时填写 |
-| `evolve.time` | `03:00` | 每日风格进化时间 |
-| `evolve.min_new_qa` | `20` | 自上次进化以来累计新增问答达到该数量时触发一次进化 |
+| `evolve.time` | — | 已废止（见 17.2）：风格进化改为按 `evolve.cron` 触发 |
+| `evolve.min_new_qa` | — | 已废止（见 17.2）：风格进化改为按 `evolve.cron` 触发 |
 | `evolve.chat_samples` | `200` | 每次进化使用的群聊样本条数 |
 | `evolve.qa_samples` | `50` | 每次进化使用的问答条数 |
 | `evolve.keep_versions` | `10` | 保留的历史风格版本数 |
@@ -139,7 +140,7 @@ class WeChatAdapter(Protocol):
 |---|---|---|
 | `message_cursor` | `group_id`、`last_sort_seq`、`updated_at` | 每个群已处理到的位置 |
 | `qa_log` | `id`、`group_id`、`asker_name`、`question`、`answer`、`style_version`、`status`、`created_at` | 问答记录；`status` 取值为 `answered`（已发出回复）、`skipped_rate_limit`、`skipped_quiet`、`skipped_stale`、`llm_failed`、`send_failed` |
-| `keyword_hit` | `id`、`group_id`、`rule_id`、`sort_seq`、`replied`、`created_at` | 关键词命中记录，用于冷却判断 |
+| `keyword_hit` | `id`、`group_id`、`rule_id`、`sort_seq`、`replied`、`replied_at`、`created_at` | 关键词命中记录；`replied_at` 记录实际回复的时间，用于冷却判断 |
 | `style_profile` | `version`、`profile_json`、`rationale`、`created_at` | 风格档案历史版本 |
 | `settings` | `key`、`value` | 当前生效的风格版本号等；每次组装提示词时都从这里读取，回退后无需重启 |
 | `chat_sample` | `id`、`group_id`、`sender_alias`、`text`、`msg_time`、`created_at` | 群聊样本（昵称已替换为编号） |
@@ -164,9 +165,10 @@ class WeChatAdapter(Protocol):
 2. 组装提示词：
    - 系统提示词 = `persona.system_prompt_base` + 当前生效的风格档案（渲染为文字）。
    - 上下文 = 接入层读取的该群在本次提问之前的最近 `qa.context_messages` 条原始消息，智能体自己的消息作为助手消息，其余作为用户消息并在前面标注发言人昵称；开启 `qa.anonymize_context` 时昵称替换为编号。
-   - 最后一条用户消息为本次问题。
+   - 本次问题单独作为最后一条用户消息，并标记为「【本次提问】」。
+   - 系统提示词中的回答规则：只回答「本次提问」这一条，上下文只用于理解背景；回复中不使用 @，不点名或称呼其他人。
 3. 调用网关的 `/v1/chat/completions` 得到回答，超过 `qa.max_reply_chars` 的部分截断。
-4. 发送前再次检查是否已进入免打扰时段。回复文本按需加上 `@提问者 ` 前缀，每段不超过 500 字，分段发送。
+4. 发送前再次检查是否已进入免打扰时段。开启 `qa.mention_asker` 时回复文本加上 `@提问者 ` 前缀（默认不加），每段不超过 500 字，分段发送。
 5. 写入 `qa_log`，记录当时使用的风格版本号。
 
 ### 9.2 人设的两部分
@@ -261,3 +263,52 @@ class WeChatAdapter(Protocol):
 ## 16. 未来的扩展
 
 以后需要迁移到 Linux 长期运行时，保持核心模块与智能体模块不变，只替换 `adapter` 层：例如在 Linux 服务器的 Windows 虚拟机中运行本程序，或将接入层拆成独立服务通过 HTTP 供逻辑层调用。
+
+---
+
+## 17. 第二阶段变更（2026-12-22 确认）
+
+以下变更已与需求方确认，与前文冲突之处以本节为准。
+
+### 17.1 已知问题修复
+
+1. **每条消息最多处理一次**：主循环在处理一条消息之前，先把游标推进到这条消息。进程中途崩溃时这条消息不会被重复处理；代价是正在处理的那一条可能得不到回复。
+2. **分段回复计入限流**：一条回复只要第一段发送成功，就计入一次限流；后续分段失败不再补记。
+3. **关键词命中的时效**：关键词命中与问答一样受 `qa.max_question_age_minutes` 限制，过期的命中只记录日志、不回复。
+4. **日志与问答记录的保留**：日志文件按大小轮转（每个 5 MB，保留 3 份备份）；问答记录保留 `storage.qa_retention_days`（默认 90 天）后清理，与群聊样本一起在每次风格进化结束时执行。
+
+### 17.2 风格进化频率改为 cron 表达式
+
+- 新增 `evolve.cron`（默认 `"0 * * * *"`，即每小时的第 0 分钟），使用 croniter 解析，加载时校验，非法表达式报 `ConfigError`。
+- 触发判断：上一个 cron 触发时刻晚于上次进化（或上次尝试）的时间即触发；触发后若没有新增样本仍然跳过并记录时间。时区为本地时间。
+- 移除 `evolve.time` 与 `evolve.min_new_qa` 两个配置项。
+
+### 17.3 图片与文件的理解
+
+- **消息分类**：接入层把消息分为文本、图片、文件、系统四类，`NewMessage` 增加 `local_id`、`shard`、`msg_type` 字段（图片、文件下载需要 `local_id` 与 `shard`）。图片与文件消息不再视为系统消息，也不写入群聊样本；在问答上下文中以「[图片]」「[文件：文件名]」占位。
+- **附件查找**：收到提问后，在提问之前的最近 3 条消息、且距提问不超过 5 分钟的范围内，查找图片与文件，各取最近的一个。
+- **图片**：通过库的 `MediaDownloader.download_image` 下载到 `data/media/`，以 base64 图片的形式随问题交给模型；`llm.vision_model` 可单独指定支持图片的模型，留空时使用 `llm.model`。
+- **文件**：通过库的 `MediaDownloader.download_file` 下载后提取文本，支持 txt、md、csv、json、pdf、docx，最多取前 8000 字，附在问题之后。
+- **失败处理**：下载或解析失败时照常只回答文字问题，并记录原因；单次附件处理超过 60 秒则放弃附件。
+
+### 17.4 新成员欢迎
+
+- **触发**：白名单群内出现内容含「加入了群聊」（被邀请加入）或「加入群聊」（扫描群二维码加入）的系统消息；退群、被移出群聊的通知不在此列。
+- **生成**：由模型按当前固定人设与风格档案生成一两句欢迎语，要求不点名、不使用 @；`welcome.instruction` 可追加要求。
+- **发送**：与问答共用限流与免打扰；同一群在 `welcome.cooldown_minutes`（默认 10 分钟）内只欢迎一次；`welcome.enabled` 默认 `true`。
+- **记录**：欢迎语写入 `qa_log`，`status` 为 `welcome_sent` 或 `welcome_failed`，不计入风格进化的问答样本。
+
+### 17.5 主动活跃模式（2026-12-22 追加）
+
+被 @ 时照常立即回复；此外智能体按固定节奏主动参与群聊。
+
+- **节奏**：每个白名单群独立计时，每 `chatter.interval_minutes`（默认 5 分钟）检查一次。
+- **首个周期**：程序启动时开始计第一个周期；启动后不满一个间隔时不主动发言。
+- **触发条件**：该群在这段时间内有智能体以外的成员发送的新消息；没有新消息的群不发言，下一个周期从这次检查起算。停机期间积压的旧消息不算这段时间内的新消息。
+- **活跃消息**：以这段时间的群聊内容为场景，由模型按人设与风格档案生成 `chatter.messages_per_burst`（默认 2，范围 1–3）条简短消息，按 `chatter.burst_gap_seconds`（默认 8 秒）的间隔逐条发送。要求贴合正在聊的话题，不点名、不使用 @。
+- **对话窗口**：活跃消息发出后，该群进入持续 `chatter.listen_seconds`（默认 60 秒）的对话窗口；被 @ 的提问得到回答、或关键词回复发出之后，同样进入对话窗口（已有窗口不缩短截止时间）。窗口内该群的每条新文本消息（智能体自己发的除外）都会得到回复，不需要 @，最多回复 `chatter.max_replies_per_window`（默认 3）条；窗口结束后恢复为只响应 @。
+- **频率约束**：活跃消息与窗口内的回复共用每个群每小时 `chatter.max_per_hour`（默认 6 条）的上限，不占用问答的额度；免打扰时段内不执行。
+- **记录**：活跃消息与窗口内回复写入 `qa_log`，`status` 分别为 `chatter_sent` 与 `conversation_answered`，不计入风格进化的问答样本。
+- 周期未到、群内无新消息、免打扰时段这类常态跳过不写记录，只记录真正尝试过的结果（发出、额度用尽、免打扰、失败）。
+- **开关**：`chatter.enabled` 默认 `true`，设为 `false` 时恢复为只响应 @ 与关键词。
+- **风险提示**：主动发言会提高账号被微信风控的可能性，默认参数偏保守；群聊越冷清，主动发言越显得突兀，建议只在较活跃的群开启。

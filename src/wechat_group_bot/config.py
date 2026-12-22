@@ -20,6 +20,15 @@ DEFAULT_EVOLVE_CRON = "0 * * * *"
 DEFAULT_MEDIA_DIR = "data/media"
 DEFAULT_WELCOME_COOLDOWN_MINUTES = 10
 DEFAULT_WELCOME_INSTRUCTION = "简短友好，一两句话，介绍自己能帮忙做什么"
+DEFAULT_CHATTER_INTERVAL_MINUTES = 5
+DEFAULT_CHATTER_MESSAGES_PER_BURST = 2
+# 一次主动发言的条数上限：再多就成了刷屏，也会更快耗尽每小时的活跃额度
+MAX_CHATTER_MESSAGES_PER_BURST = 3
+DEFAULT_CHATTER_BURST_GAP_SECONDS = 8
+DEFAULT_CHATTER_LISTEN_SECONDS = 60
+DEFAULT_CHATTER_MAX_REPLIES_PER_WINDOW = 3
+DEFAULT_CHATTER_MAX_PER_HOUR = 6
+DEFAULT_CHATTER_INSTRUCTION = "贴合群里最近聊的话题，简短自然，不要刷屏，不点名、不使用 @"
 
 
 class ConfigError(ValueError):
@@ -64,6 +73,14 @@ class Config:
     welcome_enabled: bool
     welcome_cooldown_minutes: int
     welcome_instruction: str
+    chatter_enabled: bool
+    chatter_interval_minutes: int
+    chatter_messages_per_burst: int
+    chatter_burst_gap_seconds: int
+    chatter_listen_seconds: int
+    chatter_max_replies_per_window: int
+    chatter_max_per_hour: int
+    chatter_instruction: str
     groups: tuple[str, ...]
     keywords: tuple[KeywordRule, ...]
     llm_base_url: str
@@ -158,6 +175,42 @@ def _parse_non_negative_int(raw: Any, field: str) -> int:
     return value
 
 
+def _parse_positive_int(raw: Any, field: str, maximum: int | None = None) -> int:
+    """取一个正整数配置项，可选用 maximum 限定上限。
+
+    这些值是间隔、时长或条数，0 与负数都没有意义：例如主动发言的间隔为 0 时，每一轮轮询都会重新尝试发言。
+    """
+    value = _parse_non_negative_int(raw, field)
+    if value < 1:
+        raise ConfigError(f"{field}: 必须 ≥ 1，实际为 {raw!r}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{field}: 不能超过 {maximum}，实际为 {raw!r}")
+    return value
+
+
+def _parse_bool(raw: Any, field: str) -> bool:
+    """取一个开关配置项，只认真正的布尔值。
+
+    带引号的 "false" 若按真值处理会被当成「开启」：用户以为关掉了某个功能，机器人却照常执行。
+    """
+    if not isinstance(raw, bool):
+        raise ConfigError(f"{field}: 应为 true 或 false，实际为 {raw!r}")
+    return raw
+
+
+def _parse_instruction(raw: Any, field: str) -> str:
+    """取对模型生成内容的额外要求：必须是去掉首尾空白后不为空的字符串。
+
+    要求决定生成内容的长度与内容：留空时模型只被告知「要写点什么」，可能写出长篇大论。
+    """
+    if not isinstance(raw, str):
+        raise ConfigError(f"{field}: 应为字符串，实际为 {raw!r}")
+    instruction = raw.strip()
+    if not instruction:
+        raise ConfigError(f"{field}: 不能为空")
+    return instruction
+
+
 def _load_nicknames_by_group(raw: Any) -> dict[str, str]:
     """bot.nicknames_by_group：{群 ID: 昵称}。
 
@@ -177,22 +230,43 @@ def _load_nicknames_by_group(raw: Any) -> dict[str, str]:
 
 def _load_welcome(raw: Any) -> tuple[bool, int, str]:
     """welcome 段：开关、同一群两次欢迎之间的冷却分钟数、对欢迎语的额外要求。"""
-    enabled = _get_opt(raw, ("welcome", "enabled"), True)
-    if not isinstance(enabled, bool):
-        # 开关只认布尔值：带引号的 "false" 若按真值处理会被当成「开启」，
-        # 用户以为关掉了欢迎，机器人却照常发言
-        raise ConfigError(f"welcome.enabled: 应为 true 或 false，实际为 {enabled!r}")
-    instruction = _get_opt(raw, ("welcome", "instruction"), DEFAULT_WELCOME_INSTRUCTION)
-    if not isinstance(instruction, str):
-        raise ConfigError(f"welcome.instruction: 应为字符串，实际为 {instruction!r}")
-    instruction = instruction.strip()
-    if not instruction:
-        # 欢迎要求决定欢迎语的长度与内容：留空时模型只被告知「欢迎新成员」，可能写出长篇大论
-        raise ConfigError("welcome.instruction: 不能为空")
     cooldown = _parse_non_negative_int(
         _get_opt(raw, ("welcome", "cooldown_minutes"), DEFAULT_WELCOME_COOLDOWN_MINUTES),
         "welcome.cooldown_minutes")
-    return enabled, cooldown, instruction
+    return (_parse_bool(_get_opt(raw, ("welcome", "enabled"), True), "welcome.enabled"),
+            cooldown,
+            _parse_instruction(_get_opt(raw, ("welcome", "instruction"), DEFAULT_WELCOME_INSTRUCTION),
+                               "welcome.instruction"))
+
+
+def _load_chatter(raw: Any) -> dict[str, Any]:
+    """chatter 段：主动活跃模式的开关、节奏、数量上限与发言要求。
+
+    返回的字典以 Config 的同名字段为键，构造 Config 时直接展开。
+    """
+    section = ("chatter",)
+    return {
+        "chatter_enabled": _parse_bool(_get_opt(raw, (*section, "enabled"), True), "chatter.enabled"),
+        "chatter_interval_minutes": _parse_positive_int(
+            _get_opt(raw, (*section, "interval_minutes"), DEFAULT_CHATTER_INTERVAL_MINUTES),
+            "chatter.interval_minutes"),
+        "chatter_messages_per_burst": _parse_positive_int(
+            _get_opt(raw, (*section, "messages_per_burst"), DEFAULT_CHATTER_MESSAGES_PER_BURST),
+            "chatter.messages_per_burst", maximum=MAX_CHATTER_MESSAGES_PER_BURST),
+        "chatter_burst_gap_seconds": _parse_non_negative_int(
+            _get_opt(raw, (*section, "burst_gap_seconds"), DEFAULT_CHATTER_BURST_GAP_SECONDS),
+            "chatter.burst_gap_seconds"),
+        "chatter_listen_seconds": _parse_positive_int(
+            _get_opt(raw, (*section, "listen_seconds"), DEFAULT_CHATTER_LISTEN_SECONDS),
+            "chatter.listen_seconds"),
+        "chatter_max_replies_per_window": _parse_positive_int(
+            _get_opt(raw, (*section, "max_replies_per_window"), DEFAULT_CHATTER_MAX_REPLIES_PER_WINDOW),
+            "chatter.max_replies_per_window"),
+        "chatter_max_per_hour": _parse_positive_int(
+            _get_opt(raw, (*section, "max_per_hour"), DEFAULT_CHATTER_MAX_PER_HOUR), "chatter.max_per_hour"),
+        "chatter_instruction": _parse_instruction(
+            _get_opt(raw, (*section, "instruction"), DEFAULT_CHATTER_INSTRUCTION), "chatter.instruction"),
+    }
 
 
 def _parse_quiet_hours(text: str) -> tuple[int, int]:
@@ -280,6 +354,7 @@ def load_config(path: str | Path) -> Config:
         # 下载目录留空时，库会把附件写进它自带的默认目录（用户文档目录），与 storage.path 不在一处，出了问题难以排查
         raise ConfigError("storage.media_dir: 不能为空")
     welcome_enabled, welcome_cooldown, welcome_instruction = _load_welcome(raw)
+    chatter = _load_chatter(raw)
     return Config(
         nickname=nickname,
         account=account,
@@ -321,6 +396,7 @@ def load_config(path: str | Path) -> Config:
         welcome_enabled=welcome_enabled,
         welcome_cooldown_minutes=welcome_cooldown,
         welcome_instruction=welcome_instruction,
+        **chatter,
         chat_sample_retention_days=int(_get_opt(raw, ("storage", "chat_sample_retention_days"), 30)),
         keyword_hit_retention_days=int(_get_opt(raw, ("storage", "keyword_hit_retention_days"), 30)),
         qa_retention_days=_parse_non_negative_int(

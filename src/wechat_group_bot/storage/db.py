@@ -171,6 +171,19 @@ class Database:
         ).fetchall()
         return [(str(row[0]), float(row[1])) for row in rows]
 
+    def recent_qa_send_times(self, statuses: tuple[str, ...], since: float) -> list[tuple[str, float]]:
+        """自 since 起、状态在 statuses 里的问答记录的 (group_id, 时间)，按时间升序。
+
+        调用方只应传入「发送成功后才写入」的状态：主动活跃的限流计数在重启后靠它恢复
+        （chatter_sent 与 conversation_answered），没发出去的记录不占额度。
+        """
+        rows = self._conn.execute(
+            "SELECT group_id, created_at AS sent_at FROM qa_log"
+            f" WHERE status IN ({', '.join('?' for _ in statuses)}) AND created_at >= ? ORDER BY sent_at",
+            (*statuses, since),
+        ).fetchall()
+        return [(str(row[0]), float(row[1])) for row in rows]
+
     # ---- 风格档案 ----
     def get_setting(self, key: str, default: str | None = None) -> str | None:
         row = self._conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
@@ -235,6 +248,21 @@ class Database:
         rows = self._conn.execute(
             "SELECT group_id, sender_alias, text, msg_time FROM chat_sample ORDER BY id DESC LIMIT ?",
             (limit,),
+        ).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    def chat_samples_since(self, group_id: str, since: float, limit: int) -> list[dict]:
+        """某个群自 since 起新写入的群聊样本，按时间先后排列（旧的在前），最多 limit 条（取最近的）。
+
+        主动活跃以这段时间的群聊为场景。不能先取全库最近 limit 条再按群过滤：
+        其他群的消息一多，就会把这个群的样本挤出结果，让这个群看起来「没有新消息」。
+        """
+        if limit <= 0:
+            return []
+        rows = self._conn.execute(
+            "SELECT group_id, sender_alias, text, msg_time FROM chat_sample"
+            " WHERE group_id = ? AND created_at >= ? ORDER BY id DESC LIMIT ?",
+            (group_id, since, limit),
         ).fetchall()
         return [dict(r) for r in reversed(rows)]
 

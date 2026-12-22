@@ -29,6 +29,9 @@ LLM_FAILED = "llm_failed"
 SEND_FAILED = "send_failed"
 
 SEGMENT_CHARS = 500
+# 提示词里标出「本次要回答的那一条」的标记：系统提示词的回答规则要求模型只回应带这个标记的消息。
+# 对话窗口内的回复（见 agent/chatter.py）沿用同一个标记，才能适用同一套回答规则
+QUESTION_MARK = "【本次提问】"
 
 
 # 附件处理（下载、解析）的最长等待时间。主循环是单线程的：附件处理得再久，也不能让轮询一直停在这里
@@ -104,7 +107,7 @@ class AnswerService:
     def _question_content(self, msg: NewMessage, question: str, context: list[NewMessage]) -> str | list[dict]:
         """组装本次提问的内容：纯文本；带图片时是「文字 + 图片」的多段内容，与问题放进同一条 user 消息。"""
         image_url, file_text = self._prepare_attachments(msg, context)
-        text = f"【本次提问】{question}"
+        text = f"{QUESTION_MARK}{question}"
         if file_text:
             text = f"{text}\n{ATTACHMENT_LABEL}\n{file_text}"
         if image_url is None:

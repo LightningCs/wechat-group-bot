@@ -278,3 +278,91 @@ def test_empty_or_non_text_welcome_instruction_is_rejected(tmp_path, value):
     data["welcome"] = {"instruction": value}
     with pytest.raises(ConfigError, match="welcome.instruction"):
         load_config(_write(tmp_path, data))
+
+
+# ---- 主动活跃模式 ----
+
+def test_chatter_settings_have_defaults_and_can_be_overridden(tmp_path):
+    cfg = load_config(_write(tmp_path, _base()))
+    assert cfg.chatter_enabled is True
+    assert cfg.chatter_interval_minutes == 5
+    assert cfg.chatter_messages_per_burst == 2
+    assert cfg.chatter_burst_gap_seconds == 8
+    assert cfg.chatter_listen_seconds == 60
+    assert cfg.chatter_max_replies_per_window == 3
+    assert cfg.chatter_max_per_hour == 6
+    assert cfg.chatter_instruction == "贴合群里最近聊的话题，简短自然，不要刷屏，不点名、不使用 @"
+    data = _base()
+    data["chatter"] = {
+        "enabled": False, "interval_minutes": 10, "messages_per_burst": 3, "burst_gap_seconds": 0,
+        "listen_seconds": 120, "max_replies_per_window": 1, "max_per_hour": 12, "instruction": " 多用表情包 ",
+    }
+    cfg = load_config(_write(tmp_path, data))
+    # 发送间隔为 0 表示同一个 burst 里的消息连续发出；其余取值都在允许范围内
+    assert (cfg.chatter_enabled, cfg.chatter_interval_minutes, cfg.chatter_messages_per_burst,
+            cfg.chatter_burst_gap_seconds, cfg.chatter_listen_seconds, cfg.chatter_max_replies_per_window,
+            cfg.chatter_max_per_hour, cfg.chatter_instruction) == (
+                False, 10, 3, 0, 120, 1, 12, "多用表情包")
+
+
+def test_empty_chatter_values_fall_back_to_defaults(tmp_path):
+    # 与其他配置段一致：YAML 里留空（null）的项等同于没写，不能把 None 带进运行时
+    data = _base()
+    data["chatter"] = {key: None for key in (
+        "enabled", "interval_minutes", "messages_per_burst", "burst_gap_seconds",
+        "listen_seconds", "max_replies_per_window", "max_per_hour", "instruction")}
+    cfg = load_config(_write(tmp_path, data))
+    assert (cfg.chatter_enabled, cfg.chatter_interval_minutes, cfg.chatter_messages_per_burst,
+            cfg.chatter_burst_gap_seconds, cfg.chatter_listen_seconds, cfg.chatter_max_replies_per_window,
+            cfg.chatter_max_per_hour) == (True, 5, 2, 8, 60, 3, 6)
+    assert cfg.chatter_instruction == "贴合群里最近聊的话题，简短自然，不要刷屏，不点名、不使用 @"
+
+
+@pytest.mark.parametrize("field", [
+    "interval_minutes", "messages_per_burst", "listen_seconds", "max_replies_per_window", "max_per_hour",
+])
+@pytest.mark.parametrize("value", [0, -1, 1.5, "abc", True])
+def test_chatter_counts_and_durations_must_be_positive_integers(tmp_path, field, value):
+    # 这些值是间隔、时长或条数：0 与负数都没有意义（例如间隔为 0 时每一轮轮询都会重新尝试发言），
+    # 带小数的值若放行会被 int() 悄悄截断
+    data = _base()
+    data["chatter"] = {field: value}
+    with pytest.raises(ConfigError, match=f"chatter.{field}"):
+        load_config(_write(tmp_path, data))
+
+
+@pytest.mark.parametrize("value", [4, 100])
+def test_messages_per_burst_cannot_exceed_three(tmp_path, value):
+    # 一次主动发言最多 3 条：条数再多就成了刷屏，也会更快耗尽每小时的活跃额度
+    data = _base()
+    data["chatter"] = {"messages_per_burst": value}
+    with pytest.raises(ConfigError, match="chatter.messages_per_burst"):
+        load_config(_write(tmp_path, data))
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, "abc", True])
+def test_invalid_burst_gap_is_rejected(tmp_path, value):
+    # 发送间隔是秒数：0 表示不等待，负数没有意义，带小数的值若放行会被 int() 悄悄截断
+    data = _base()
+    data["chatter"] = {"burst_gap_seconds": value}
+    with pytest.raises(ConfigError, match="chatter.burst_gap_seconds"):
+        load_config(_write(tmp_path, data))
+
+
+@pytest.mark.parametrize("value", ["false", "true", 1, 0, "yes"])
+def test_chatter_enabled_must_be_a_boolean(tmp_path, value):
+    # 开关只认真正的布尔值：带引号的 "false" 若按真值处理会被当成「开启」，
+    # 用户以为关掉了主动发言，机器人却照常发言
+    data = _base()
+    data["chatter"] = {"enabled": value}
+    with pytest.raises(ConfigError, match="chatter.enabled"):
+        load_config(_write(tmp_path, data))
+
+
+@pytest.mark.parametrize("value", ["", "  ", 123, ["简短自然"]])
+def test_empty_or_non_text_chatter_instruction_is_rejected(tmp_path, value):
+    # 发言要求决定主动发言的内容与长度；留空时模型只被告知「参与讨论」，可能写出长篇大论或点名群成员
+    data = _base()
+    data["chatter"] = {"instruction": value}
+    with pytest.raises(ConfigError, match="chatter.instruction"):
+        load_config(_write(tmp_path, data))

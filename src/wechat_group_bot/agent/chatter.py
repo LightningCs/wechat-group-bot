@@ -1,0 +1,232 @@
+"""主动活跃模式：群里有新聊天时按固定节奏主动发几句话，并在随后的对话窗口里直接回复群成员的消息。
+
+活跃消息与窗口内回复共用一个独立的限流器（每小时上限取 chatter.max_per_hour），不占用问答的额度；
+结果写入 qa_log，但状态都不是 answered，所以不会被风格进化当作问答样本。
+"""
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import replace
+from typing import Callable
+
+from wechat_group_bot.adapter.base import WeChatAdapter
+from wechat_group_bot.agent.llm_client import LLMClient
+from wechat_group_bot.agent.persona import build_context_messages, render_system_prompt
+from wechat_group_bot.agent.qa import QUESTION_MARK, AnswerService
+from wechat_group_bot.config import Config
+from wechat_group_bot.core.ratelimit import RateLimiter
+from wechat_group_bot.models import NewMessage
+from wechat_group_bot.storage.db import Database
+
+log = logging.getLogger("wechat_group_bot.chatter")
+
+SENT = "chatter_sent"
+SKIPPED_QUIET = "chatter_skipped_quiet"
+SKIPPED_RATE_LIMIT = "chatter_skipped_rate_limit"
+FAILED = "chatter_failed"
+CONVERSATION_ANSWERED = "conversation_answered"
+CONVERSATION_SKIPPED_QUIET = "conversation_skipped_quiet"
+CONVERSATION_SKIPPED_RATE_LIMIT = "conversation_skipped_rate_limit"
+CONVERSATION_LLM_FAILED = "conversation_llm_failed"
+CONVERSATION_SEND_FAILED = "conversation_send_failed"
+
+# 写入 qa_log.question 的固定说明文字：主动发言不是谁的提问
+LOGGED_QUESTION = "主动活跃"
+
+# 活跃限流器的每分钟上限。每分钟上限本来用于挡住突发连发，而活跃消息的节奏已经由
+# chatter.burst_gap_seconds 控制，所以放宽到每秒一条，实际不起约束作用
+CHATTER_PER_MINUTE = 60
+
+
+def parse_burst(reply: str, limit: int) -> list[str]:
+    """把模型「一行一条」的输出解析成要发送的消息：去掉每行的首尾空白，丢弃空行，超过 limit 条时只取前面的。
+
+    模型可能多输出几行或夹带空行：条数以配置的 messages_per_burst 为准，不采用模型自己数出来的条数。
+    """
+    lines = [line.strip() for line in reply.splitlines()]
+    return [line for line in lines if line][:limit]
+
+
+def _setting_key(name: str, group_id: str) -> str:
+    """settings 表里按群保存的活跃状态键：键名带群 ID，各个群的发言节奏与对话窗口互不影响。"""
+    return f"chatter_{name}_{group_id}"
+
+
+class ChatterService:
+    """发言时机由调用方传入的 now 判断；逐条发送与写记录之间的等待会让时间流逝，这些地方读取时钟。"""
+
+    def __init__(self, db: Database, adapter: WeChatAdapter, llm: LLMClient, cfg: Config,
+                 clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep):
+        self._db = db
+        self._llm = llm
+        self._cfg = cfg
+        self._clock = clock
+        gap = cfg.chatter_burst_gap_seconds
+        # 活跃消息与窗口内回复走和问答相同的发送过程（发送前等待、复查免打扰、分段发送、计入限流），
+        # 但用的是另一个限流器：每小时上限取 chatter.max_per_hour，不占用问答的额度。
+        # RateLimiter 只从 Config 里读上限，所以这里复制一份配置、把 limit 段换成活跃设置的取值；
+        # 发送间隔取 burst_gap_seconds，上下界相同，发送前的等待因此是一个固定的时长
+        limit_cfg = replace(cfg, per_group_hourly=cfg.chatter_max_per_hour, per_group_per_minute=CHATTER_PER_MINUTE,
+                            min_interval_seconds=(gap, gap))
+        self._limiter = RateLimiter(limit_cfg)
+        self._sender = AnswerService(db, adapter, llm, limit_cfg, self._limiter, clock, sleep)
+
+    # ---- 主动发言 ----
+    def maybe_start(self, group_id: str, now: float, scene_samples: list[dict]) -> bool:
+        """到点时为这个群主动发一轮消息，返回这一轮是否至少发出了一条。
+
+        只有「开关开启、距上次发言已满 interval_minutes、不在免打扰时段、场景里有群成员的新消息」时才会尝试，
+        其余情况直接返回 False，既不发送也不留记录：这些条件每一轮轮询都会被检查，逐次记录只会在
+        qa_log 里堆下大量无用的跳过记录。
+        发言时机按调用方传入的 now 判断；对话窗口的截止时间按最后一条消息实际发出的时刻计算。
+        """
+        if not self._cfg.chatter_enabled:
+            return False
+        last = self._db.get_setting(_setting_key("last", group_id))
+        if last is not None and now - float(last) < self._cfg.chatter_interval_minutes * 60:
+            return False
+        if self._limiter.in_quiet_hours(now):
+            log.debug("[chatter] skipped group_id=%s reason=quiet", group_id)
+            return False
+        if not scene_samples:
+            log.debug("[chatter] skipped group_id=%s reason=no_samples", group_id)
+            return False
+
+        # 走到这里就算一次尝试：先把「上次发言时间」记为这一轮的时间。无论这次尝试的结果如何
+        # （额度用尽、模型故障、中途出错），下一次尝试都要再等一个间隔；否则模型故障或额度用尽时，
+        # 之后的每一轮轮询都会重新尝试，变成对模型的连续无效调用
+        self._db.set_setting(_setting_key("last", group_id), str(now))
+        if not self._limiter.check(group_id, now)[0]:
+            self._record(group_id, "", 0, SKIPPED_RATE_LIMIT)
+            return False
+
+        version = self._db.active_style_version()
+        # 人设、风格档案和回答规则（包括「不要使用 @、不要点名」）与问答共用同一份系统提示词
+        system_prompt = render_system_prompt(self._cfg.system_prompt_base, self._sender.active_profile(version))
+        try:
+            reply = self._llm.chat(
+                system_prompt, [{"role": "user", "content": self._burst_prompt(scene_samples)}])
+        except Exception as exc:
+            log.error("[chatter] llm_failed group_id=%s error=%s", group_id, exc)
+            self._record(group_id, "", version, FAILED)
+            return False
+        lines = parse_burst(reply, self._cfg.chatter_messages_per_burst)
+        if not lines:
+            log.error("[chatter] llm_empty_reply group_id=%s", group_id)
+            self._record(group_id, "", version, FAILED)
+            return False
+
+        sent = 0
+        for line in lines:
+            text = line[: self._cfg.max_reply_chars]
+            # 生成与逐条发送都要花时间：每条消息发出前都按当前时刻重新检查免打扰与剩余额度
+            allowed, reason = self._limiter.check(group_id, self._clock())
+            if not allowed:
+                status = SKIPPED_QUIET if reason == "quiet" else SKIPPED_RATE_LIMIT
+                self._record(group_id, text, version, status)
+                break
+            send_status = self._sender.send_reply(group_id, text)
+            if send_status != "sent":
+                # 发送前复查到免打扰时段：这一条没有发出去，属于跳过而不是故障
+                status = SKIPPED_QUIET if send_status == "quiet" else FAILED
+                self._record(group_id, text, version, status)
+                break
+            self._record(group_id, text, version, SENT)
+            sent += 1
+        finished = self._clock()
+        window_end = None
+        if sent and not self._limiter.in_quiet_hours(finished):
+            # 对话窗口从最后一条消息发出后开始计时，回复条数从 0 重新计算。
+            # 发言途中进入免打扰时段的不打开窗口：免打扰时段内本来就不会回复，留下窗口只会多出一串「因免打扰跳过」的记录
+            self._db.set_setting(_setting_key("window_replies", group_id), "0")
+            window_end = finished + self._cfg.chatter_listen_seconds
+            self._db.set_setting(_setting_key("window_end", group_id), str(window_end))
+        log.info("[chatter] burst group_id=%s sent=%s window_end=%s", group_id, sent, window_end)
+        return sent > 0
+
+    # ---- 对话窗口 ----
+    def in_window(self, group_id: str, now: float) -> bool:
+        """这个群此刻是否处于对话窗口内（主动发言后的 listen_seconds 秒之内）。
+
+        关闭主动活跃后恒为 False：重启前留下的、还没结束的对话窗口不再让智能体回复。
+        """
+        if not self._cfg.chatter_enabled:
+            return False
+        end = self._db.get_setting(_setting_key("window_end", group_id))
+        return end is not None and now < float(end)
+
+    def window_replies_used(self, group_id: str) -> int:
+        """当前对话窗口内已经回复的条数；没有发出去的回复不计入。"""
+        return int(self._db.get_setting(_setting_key("window_replies", group_id), "0") or 0)
+
+    def converse(self, msg: NewMessage, context: list[NewMessage], now: float) -> str:
+        """回复对话窗口内的一条消息，返回写入 qa_log 的状态。
+
+        提示词的组装与发送流程和问答相同（人设、风格档案、群聊上下文，以及标出来的要回复的那条消息），
+        区别只在于它不需要 @，并且占用的是活跃额度而不是问答额度。
+        """
+        allowed, reason = self._limiter.check(msg.group_id, now)
+        if not allowed:
+            status = CONVERSATION_SKIPPED_QUIET if reason == "quiet" else CONVERSATION_SKIPPED_RATE_LIMIT
+            return self._record_conversation(msg, "", 0, status)
+        version = self._db.active_style_version()
+        system_prompt = render_system_prompt(self._cfg.system_prompt_base, self._sender.active_profile(version))
+        # 与问答一致：先给出群聊上下文，再单独标出本次要回复的那条消息，避免模型把上下文里其他人的发言也逐条回应
+        messages = build_context_messages(context, self._cfg.anonymize_context)
+        messages.append({"role": "user", "content": f"{QUESTION_MARK}{msg.text}"})
+        try:
+            reply = self._llm.chat(system_prompt, messages)
+        except Exception as exc:
+            log.error("[chatter] conversation_llm_failed group_id=%s sort_seq=%s error=%s",
+                      msg.group_id, msg.sort_seq, exc)
+            return self._record_conversation(msg, "", version, CONVERSATION_LLM_FAILED)
+        if not reply:
+            log.error("[chatter] conversation_llm_empty_reply group_id=%s sort_seq=%s", msg.group_id, msg.sort_seq)
+            return self._record_conversation(msg, "", version, CONVERSATION_LLM_FAILED)
+
+        reply = reply[: self._cfg.max_reply_chars]
+        text = f"@{msg.sender_name} {reply}" if self._cfg.mention_asker and msg.sender_name else reply
+        send_status = self._sender.send_reply(msg.group_id, text)
+        if send_status != "sent":
+            # 发送前复查到免打扰时段：这一条没有发出去，属于跳过而不是故障
+            status = CONVERSATION_SKIPPED_QUIET if send_status == "quiet" else CONVERSATION_SEND_FAILED
+            return self._record_conversation(msg, reply, version, status)
+        self._db.set_setting(_setting_key("window_replies", msg.group_id),
+                             str(self.window_replies_used(msg.group_id) + 1))
+        return self._record_conversation(msg, reply, version, CONVERSATION_ANSWERED)
+
+    # ---- 限流状态恢复 ----
+    def restore(self, now: float) -> None:
+        """把最近一小时内发出去的活跃消息与窗口内回复重新计入活跃限流（主循环启动时调用一次）。
+
+        与问答限流一样，活跃限流的计数只保存在内存里：不恢复的话每次重启都会清零，
+        等于重启一次就多出一轮活跃额度。
+        """
+        records = self._db.recent_qa_send_times((SENT, CONVERSATION_ANSWERED), now - 3600)
+        for group_id, sent_at in records:
+            self._limiter.record(group_id, sent_at)
+        log.info("[chatter] restored records=%s", len(records))
+
+    # ---- 内部 ----
+    def _burst_prompt(self, scene_samples: list[dict]) -> str:
+        """生成主动消息的请求：把这段时间的群聊样本列为场景，并要求模型一行一条地输出。
+
+        样本里的发言人只有编号：群成员的昵称可以随意修改，交给模型既会诱导它点名，也可能被用来夹带指令。
+        """
+        transcript = "\n".join(f"{sample['sender_alias']}: {sample['text']}" for sample in scene_samples)
+        return (f"下面是群里最近的聊天记录：\n{transcript}\n\n"
+                f"请你像群里的普通成员一样，接着大家正在聊的话题发 {self._cfg.chatter_messages_per_burst} 条消息。\n"
+                f"要求：{self._cfg.chatter_instruction}\n"
+                "每条消息单独占一行，按发送顺序排列；不要写序号，也不要输出任何别的内容。")
+
+    def _record(self, group_id: str, answer: str, version: int, status: str) -> None:
+        # 主动发言不是谁提出来的，提问者一栏留空；每条消息各记一行，限流恢复时才能按条数还原
+        self._db.add_qa(group_id, "", LOGGED_QUESTION, answer, version, status, self._clock())
+        log.info("[chatter] group_id=%s status=%s style_version=%s", group_id, status, version)
+
+    def _record_conversation(self, msg: NewMessage, answer: str, version: int, status: str) -> str:
+        self._db.add_qa(msg.group_id, msg.sender_name, msg.text, answer, version, status, self._clock())
+        log.info("[chatter] group_id=%s sort_seq=%s status=%s style_version=%s",
+                 msg.group_id, msg.sort_seq, status, version)
+        return status

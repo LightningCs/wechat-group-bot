@@ -385,21 +385,24 @@ def test_empty_or_non_text_chatter_instruction_is_rejected(tmp_path, value):
 # ---- 表情包 ----
 
 STICKER_FIELDS = ("enabled", "dir", "scan_interval_minutes", "max_candidates", "max_per_reply",
-                  "recognize_received")
+                  "recognize_received", "scan_budget_seconds")
+STICKER_DEFAULTS = (True, "data/stickers", 10, 60, 1, False, 20)
 
 
 def test_sticker_settings_have_defaults_and_can_be_overridden(tmp_path):
     cfg = load_config(_write(tmp_path, _base()))
     assert (cfg.stickers_enabled, cfg.stickers_dir, cfg.stickers_scan_interval_minutes,
             cfg.stickers_max_candidates, cfg.stickers_max_per_reply,
-            cfg.stickers_recognize_received) == (True, "data/stickers", 10, 60, 1, False)
+            cfg.stickers_recognize_received, cfg.stickers_scan_budget_seconds) == STICKER_DEFAULTS
     data = _base()
     data["stickers"] = {"enabled": False, "dir": "data/我的表情", "scan_interval_minutes": 30,
-                        "max_candidates": 20, "max_per_reply": 2, "recognize_received": True}
+                        "max_candidates": 20, "max_per_reply": 2, "recognize_received": True,
+                        "scan_budget_seconds": 5}
     cfg = load_config(_write(tmp_path, data))
     assert (cfg.stickers_enabled, cfg.stickers_dir, cfg.stickers_scan_interval_minutes,
             cfg.stickers_max_candidates, cfg.stickers_max_per_reply,
-            cfg.stickers_recognize_received) == (False, "data/我的表情", 30, 20, 2, True)
+            cfg.stickers_recognize_received, cfg.stickers_scan_budget_seconds) == (
+                False, "data/我的表情", 30, 20, 2, True, 5)
 
 
 def test_empty_sticker_values_fall_back_to_defaults(tmp_path):
@@ -409,13 +412,15 @@ def test_empty_sticker_values_fall_back_to_defaults(tmp_path):
     cfg = load_config(_write(tmp_path, data))
     assert (cfg.stickers_enabled, cfg.stickers_dir, cfg.stickers_scan_interval_minutes,
             cfg.stickers_max_candidates, cfg.stickers_max_per_reply,
-            cfg.stickers_recognize_received) == (True, "data/stickers", 10, 60, 1, False)
+            cfg.stickers_recognize_received, cfg.stickers_scan_budget_seconds) == STICKER_DEFAULTS
 
 
-@pytest.mark.parametrize("field", ["scan_interval_minutes", "max_candidates", "max_per_reply"])
+@pytest.mark.parametrize("field", ["scan_interval_minutes", "max_candidates", "max_per_reply",
+                                   "scan_budget_seconds"])
 @pytest.mark.parametrize("value", [0, -1, 1.5, "abc", True])
 def test_sticker_counts_and_intervals_must_be_positive_integers(tmp_path, field, value):
-    # 扫描间隔为 0 时每一轮轮询都会重新扫描目录；条数为 0 时表情包永远发不出去；带小数的值会被 int() 悄悄截断
+    # 扫描间隔为 0 时每一轮轮询都会重新扫描目录；扫描预算为 0 时永远建立不了索引；
+    # 条数为 0 时表情包永远发不出去；带小数的值会被 int() 悄悄截断
     data = _base()
     data["stickers"] = {field: value}
     with pytest.raises(ConfigError, match=f"stickers.{field}"):

@@ -31,6 +31,8 @@ DEFAULT_CHATTER_MAX_PER_HOUR = 6
 DEFAULT_CHATTER_INSTRUCTION = "贴合群里最近聊的话题，简短自然，不要刷屏，不点名、不使用 @"
 DEFAULT_STICKERS_DIR = "data/stickers"
 DEFAULT_STICKERS_SCAN_INTERVAL_MINUTES = 10
+# 单次扫描最多用多少秒为新文件建立索引：看图模型逐张描述很慢，一次扫描不能长时间拖住主循环
+DEFAULT_STICKERS_SCAN_BUDGET_SECONDS = 20
 # 交给模型的清单最多列这么多张表情：清单越长，提示词越长，模型也越难挑
 DEFAULT_STICKERS_MAX_CANDIDATES = 60
 DEFAULT_STICKERS_MAX_PER_REPLY = 1
@@ -89,6 +91,7 @@ class Config:
     stickers_enabled: bool
     stickers_dir: str
     stickers_scan_interval_minutes: int
+    stickers_scan_budget_seconds: int
     stickers_max_candidates: int
     stickers_max_per_reply: int
     stickers_recognize_received: bool
@@ -292,7 +295,7 @@ def _parse_quiet_hours(text: str) -> tuple[int, int]:
 
 
 def _load_stickers(raw: Any) -> dict[str, Any]:
-    """stickers 段：表情包库的开关、目录、扫描间隔，以及清单与发送数量的上限。
+    """stickers 段：表情包库的开关、目录、扫描间隔与单次扫描的时间预算，以及清单与发送数量的上限。
 
     返回的字典以 Config 的同名字段为键，构造 Config 时直接展开。
     """
@@ -307,6 +310,9 @@ def _load_stickers(raw: Any) -> dict[str, Any]:
         "stickers_scan_interval_minutes": _parse_positive_int(
             _get_opt(raw, (*section, "scan_interval_minutes"), DEFAULT_STICKERS_SCAN_INTERVAL_MINUTES),
             "stickers.scan_interval_minutes"),
+        "stickers_scan_budget_seconds": _parse_positive_int(
+            _get_opt(raw, (*section, "scan_budget_seconds"), DEFAULT_STICKERS_SCAN_BUDGET_SECONDS),
+            "stickers.scan_budget_seconds"),
         "stickers_max_candidates": _parse_positive_int(
             _get_opt(raw, (*section, "max_candidates"), DEFAULT_STICKERS_MAX_CANDIDATES),
             "stickers.max_candidates"),

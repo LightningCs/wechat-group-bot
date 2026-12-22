@@ -10,7 +10,10 @@ import base64
 import json
 import logging
 import shutil
+import time
+from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 from PIL import Image
 
@@ -31,6 +34,11 @@ DESCRIBE_PROMPT = (
     '只输出一个 JSON 对象，格式：{"description": "……", "tags": ["……"]}，不要输出其他文字。'
 )
 DESCRIBE_REQUEST = "描述这张表情图。"
+
+# 描述失败的文件按指数退避重试：连续失败的次数越多，间隔越长（10 分钟 → 20 分钟 → 40 分钟 …，最长 6 小时）。
+# 看图模型持续故障（网关不可用、模型不支持看图）时，每个扫描间隔都把同一批文件重新交给模型只会白白消耗额度
+DESCRIBE_RETRY_BASE_SECONDS = 10 * 60
+DESCRIBE_RETRY_MAX_SECONDS = 6 * 3600
 
 # 系统提示词里表情包清单的说明。格式必须与 utils/text.parse_sticker_requests 认可的写法一致
 _CATALOG_HEADER = (
@@ -57,18 +65,22 @@ def _parse_description(reply: str) -> tuple[str, list[str]]:
 
 
 class StickerLibrary:
-    """所有时间都由调用方显式传入（便于用假时钟测试），本类不自行读取系统时间。
+    """扫描间隔按调用方传入的 now 计算；扫描耗时（时间预算）用注入的 clock 计算（默认是单调时钟，
+    只用来比较先后与长短）。两者都可以替换成假时钟，便于测试。
 
-    扫描间隔按「上次扫描的时刻」计算，只保存在内存里：程序每次启动后的第一次扫描不受间隔限制，
-    相当于启动时扫描一次。
+    「上次扫描的时刻」与各文件的失败退避状态都只保存在内存里：程序每次启动后的第一次扫描不受间隔限制
+    （相当于启动时扫描一次），启动前描述失败的文件也会在启动后的第一次扫描里重试。
     """
 
-    def __init__(self, db: Database, llm: LLMClient, cfg: Config):
+    def __init__(self, db: Database, llm: LLMClient, cfg: Config, clock: Callable[[], float] = time.monotonic):
         self._db = db
         self._llm = llm
         self._cfg = cfg
         self._dir = Path(cfg.stickers_dir)
+        self._clock = clock
         self._last_scan: float | None = None
+        # 描述失败的文件：{文件名: (连续失败次数, 下次重试时刻)}，见 _defer
+        self._failures: dict[str, tuple[int, float]] = {}
 
     def scan(self, now: float, force: bool = False) -> int:
         """扫描表情包目录，为还没建立索引的文件生成描述与标签，返回本次成功建立索引的文件数。
@@ -76,7 +88,10 @@ class StickerLibrary:
         表情包库关闭（stickers.enabled 为 false）时不扫描：不为目录里的文件调用模型。
         距上次扫描不足 stickers.scan_interval_minutes 时不扫描，force 为 True 时不看间隔。
         目录不存在时返回 0：还没有放入任何表情时，目录本来就不存在。
-        单个文件出错（图片损坏、模型调用失败、返回的内容不合法）只影响这个文件，不影响其他文件。
+        单次扫描为新文件建立索引的时间不超过 stickers.scan_budget_seconds（但至少处理一个文件）：
+        没处理完的文件留给下一次扫描。
+        单个文件出错（图片损坏、模型调用失败、返回的内容不合法）只影响这个文件，不影响其他文件；
+        描述失败的文件按指数退避重试（见 _defer）。
         """
         if not self._cfg.stickers_enabled:
             return 0
@@ -116,7 +131,8 @@ class StickerLibrary:
         用户可能先把表情整理进库、之后再打开开关。
         只复制受支持的图片格式；目录里已经有同名文件时不覆盖（同名文件可能已被索引并在使用，
         覆盖会让已有的描述与图片对不上）；源文件不存在或复制失败时跳过，并记录日志。
-        建立索引的是整个目录（包括之前描述失败、等待重试的文件），所以建立索引的文件数可能多于复制的个数。
+        建立索引的是整个目录（包括之前描述失败、已到重试时间的文件），所以建立索引的文件数可能多于复制的个数；
+        复制的文件较多、超出单次扫描的时间预算时，其余文件在之后的扫描里继续建立索引。
         """
         self._dir.mkdir(parents=True, exist_ok=True)
         copied: list[str] = []
@@ -142,8 +158,20 @@ class StickerLibrary:
         if not force and self._last_scan is not None \
                 and now - self._last_scan < self._cfg.stickers_scan_interval_minutes * 60:
             return 0
-        # 先记下这次扫描的时刻再干活：扫描途中出错时，下一轮轮询不会立刻重新扫描
-        self._last_scan = now
+        started = self._clock()
+        try:
+            return self._scan_files(now, started)
+        finally:
+            # 「上次扫描时刻」记为这次扫描结束的时刻，而不是开始的时刻：扫描可能持续很久（时间预算），
+            # 从开始时刻起算间隔的话，扫描刚结束就可能又到了下一次扫描。
+            # 扫描途中出错时同样记录：否则主循环每一轮都会重新扫描、重复出错
+            self._last_scan = now + max(0.0, self._clock() - started)
+
+    def _scan_files(self, now: float, started: float) -> int:
+        """列出目录并逐个为还没建立索引的文件生成描述，返回本次成功建立索引的文件数。
+
+        started 是这次扫描开始的时刻（按注入的 clock）：每处理完一个文件，处理下一个之前检查时间预算。
+        """
         if not self._dir.is_dir():
             return 0
         try:
@@ -155,10 +183,21 @@ class StickerLibrary:
         indexed = self._db.sticker_file_names()
         # 上次没得到描述的文件沿用原来的记录重试，不重复登记
         pending = {row["file_name"]: row for row in self._db.list_stickers() if not row["description"]}
+        # 文件已经不在目录里了，它的失败记录也就没有意义（否则只会一直占着内存）
+        self._failures = {name: failures for name, failures in self._failures.items()
+                          if name in {entry.name for entry in entries}}
+        # 还需要处理的文件：受支持的图片格式、没有建立索引、也不在失败退避期内
+        waiting = [path for path in sorted(entries, key=lambda entry: entry.name)
+                   if path.suffix.lower() in SUPPORTED_SUFFIXES and path.name not in indexed
+                   and not self._in_backoff(path.name, now)]
         created = 0
-        for path in sorted(entries, key=lambda entry: entry.name):
-            if path.suffix.lower() not in SUPPORTED_SUFFIXES or path.name in indexed:
-                continue
+        budget = self._cfg.stickers_scan_budget_seconds
+        for done, path in enumerate(waiting):
+            if done and self._clock() - started >= budget:
+                # 时间预算用完：剩下的文件留给下一次扫描。至少处理一个文件，否则预算再小也永远建立不了索引
+                log.info("[stickers] scan_budget_exhausted dir=%s seconds=%s remaining=%s",
+                         self._dir, budget, len(waiting) - done)
+                break
             try:
                 created += self._index(path, pending.get(path.name), now)
             except Exception as exc:
@@ -168,10 +207,25 @@ class StickerLibrary:
                  self._dir, len(entries), created, removed)
         return created
 
+    def _in_backoff(self, file_name: str, now: float) -> bool:
+        """这个文件的描述上次失败后，是否还没到重试的时间。"""
+        failures = self._failures.get(file_name)
+        return failures is not None and now < failures[1]
+
+    def _defer(self, file_name: str, now: float) -> None:
+        """记下一次描述失败，并算出下次重试的时刻：连续失败的次数越多，间隔越长（指数退避，有上限）。"""
+        failures = self._failures.get(file_name, (0, 0.0))[0] + 1
+        delay = min(DESCRIBE_RETRY_BASE_SECONDS * 2 ** (failures - 1), DESCRIBE_RETRY_MAX_SECONDS)
+        retry_at = now + delay
+        self._failures[file_name] = (failures, retry_at)
+        log.info("[stickers] describe_deferred file=%s failures=%s retry_after=%s",
+                 file_name, failures, datetime.fromtimestamp(retry_at).strftime("%Y-%m-%d %H:%M:%S"))
+
     def _index(self, path: Path, pending: dict | None, now: float) -> int:
         """为一张还没建立索引的图片生成描述与标签；成功返回 1，失败返回 0（原因已经记录）。
 
-        图片先登记、再交给模型描述：描述失败时留下一条描述为空的记录，下次扫描重试（见 _scan 里的 pending）。
+        图片先登记、再交给模型描述：描述失败时留下一条描述为空的记录，之后按退避间隔重试
+        （记录见 _scan_files 里的 pending，重试时间见 _defer）。
         损坏的图片无法交给模型，不登记；每次扫描都会记一条日志，直到文件被替换或删除。
         """
         try:
@@ -188,7 +242,10 @@ class StickerLibrary:
             sticker_id = pending["id"]
         described = self._describe(path)
         if described is None:
+            # 这次没得到描述：按指数退避安排重试（见 _defer），不在紧接着的扫描里立刻重试
+            self._defer(path.name, now)
             return 0
+        self._failures.pop(path.name, None)
         self._db.update_sticker(sticker_id, *described)
         return 1
 

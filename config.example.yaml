@@ -42,6 +42,7 @@ stickers:
   enabled: true
   dir: "data/stickers"          # 表情包目录；需要支持看图的模型（llm.vision_model 或 llm.model）
   scan_interval_minutes: 10      # 扫描目录、为新文件建立索引的间隔（分钟）；程序启动时也会扫描一次
+  scan_budget_seconds: 20        # 单次扫描最多用多少秒为新文件建立索引；没处理完的文件留给下一次扫描
   max_candidates: 60             # 最多向模型提供多少个表情供挑选
   max_per_reply: 1               # 每条回复最多附带几张表情
   # 识别群成员发的表情包（实验性，默认关闭）：打开后，提问之前紧挨着的表情包会被截图并随问题交给模型。

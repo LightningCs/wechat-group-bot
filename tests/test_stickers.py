@@ -1,8 +1,10 @@
 """表情包库：目录扫描、索引，以及交给模型挑选的清单。"""
 import base64
+import itertools
 import io
 import json
 import logging
+from datetime import datetime
 
 import pytest
 from PIL import Image
@@ -23,10 +25,14 @@ def _describe_reply(description="一只开心跳舞的猫", tags=("开心", "猫
     return json.dumps({"description": description, "tags": list(tags)}, ensure_ascii=False)
 
 
-def _library(tmp_path, db, llm=None, **overrides) -> StickerLibrary:
-    """表情包目录在临时目录下的 stickers/；模型默认对每张图返回同一段合法的 JSON 描述。"""
+def _library(tmp_path, db, llm=None, clock=lambda: 0.0, **overrides) -> StickerLibrary:
+    """表情包目录在临时目录下的 stickers/；模型默认对每张图返回同一段合法的 JSON 描述。
+
+    扫描计时用的时钟默认固定不动（本类的所有时间都由调用方传入）：测试里扫描的「耗时」为 0，
+    需要模拟耗时（时间预算）的测试再传入会前进的时钟。
+    """
     cfg = write_config(tmp_path, stickers={"dir": str(tmp_path / "stickers"), **overrides})
-    return StickerLibrary(db, llm or FakeLLM(), cfg)
+    return StickerLibrary(db, llm or FakeLLM(), cfg, clock=clock)
 
 def _put(tmp_path, name: str, data=None) -> None:
     directory = tmp_path / "stickers"
@@ -254,3 +260,95 @@ def test_add_creates_the_library_directory(tmp_path, db):
     library = _library(tmp_path, db, FakeLLM(_describe_reply()))
     assert library.add([str(source)], TEST_NOW) == (["smile.gif"], 1)
     assert [r["file_name"] for r in db.list_stickers()] == ["smile.gif"]
+
+
+# ---- 扫描的时间预算与失败退避 ----
+
+def test_scan_stops_at_the_time_budget_and_finishes_the_rest_next_time(tmp_path, db, caplog):
+    # 单次扫描最多用 stickers.scan_budget_seconds 秒建立索引：看图模型逐张描述很慢，一次扫描不能拖住主循环；
+    # 没处理完的文件留给下一次扫描（至少处理一个文件，否则预算再小也永远建立不了索引）
+    for name in ("a.png", "b.png", "c.png"):
+        _put(tmp_path, name)
+    llm = FakeLLM(*[_describe_reply(f"表情{i}") for i in range(3)])
+    # 假时钟每读一次前进 1 秒（预算也是 1 秒）：处理完第一个文件后再读时钟，预算已经用完
+    library_clock = itertools.count(1.0, 1.0)
+    library = _library(tmp_path, db, llm, clock=library_clock.__next__, scan_budget_seconds=1)
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.stickers"):
+        assert library.scan(TEST_NOW) == 1
+    assert len(llm.calls) == 1
+    assert "[stickers] scan_budget_exhausted" in caplog.text and "remaining=2" in caplog.text
+    # 之后的扫描接着处理剩下的文件
+    assert library.scan(TEST_NOW, force=True) == 1
+    assert library.scan(TEST_NOW, force=True) == 1
+    assert [r["file_name"] for r in db.list_stickers()] == ["a.png", "b.png", "c.png"]
+    assert library.scan(TEST_NOW, force=True) == 0  # 全部建立索引后不再有「预算用完」的日志
+
+
+def test_the_scan_interval_is_counted_from_the_end_of_a_scan(tmp_path, db):
+    # 「上次扫描时刻」在扫描结束时记录：一次扫描用了很久（超过扫描间隔）时，紧接着的轮询不会立刻重新扫描
+    _put(tmp_path, "a.png")
+    _put(tmp_path, "b.png")
+    # 假时钟每读一次前进 100 秒：扫描第一个文件后预算（1 秒）就已用完，整次扫描「持续」了 200 秒
+    library_clock = itertools.count(0.0, 100.0)
+    library = _library(tmp_path, db, FakeLLM(_describe_reply(), _describe_reply()),
+                       clock=library_clock.__next__, scan_budget_seconds=1, scan_interval_minutes=1)
+    assert library.scan(TEST_NOW) == 1
+    # 距扫描开始已过 150 秒（超过 60 秒的间隔），但扫描是在第 200 秒结束的：不重新扫描
+    assert library.scan(TEST_NOW + 150) == 0
+    # 距扫描结束满一个间隔后才扫描，并接着处理上次没轮到的文件
+    assert library.scan(TEST_NOW + 260) == 1
+    assert [r["file_name"] for r in db.list_stickers()] == ["a.png", "b.png"]
+
+
+def test_a_file_whose_description_failed_is_retried_after_an_increasing_delay(tmp_path, db, caplog):
+    # 描述失败的文件不在紧接着的扫描里立刻重试，而是按连续失败的次数指数退避：
+    # 10 分钟 → 20 分钟 → 40 分钟 …，最长 6 小时。模型持续故障时，不至于每个扫描间隔都白白调用一次看图模型
+    _put(tmp_path, "a.png")
+    llm = FakeLLM("看不懂", "看不懂", "看不懂", _describe_reply())
+    library = _library(tmp_path, db, llm)
+
+    def retry_after(offset: float) -> str:
+        """把「TEST_NOW 之后 offset 秒」格式化成日志里下次重试时间的写法。"""
+        return datetime.fromtimestamp(TEST_NOW + offset).strftime("%Y-%m-%d %H:%M:%S")
+
+    # 这里的扫描一律强制进行：只验证退避，不掺入扫描间隔的影响
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.stickers"):
+        assert library.scan(TEST_NOW, force=True) == 0
+        # 紧接着的扫描（退避期 10 分钟之内）不重试
+        assert library.scan(TEST_NOW + 1, force=True) == 0
+        assert library.scan(TEST_NOW + 600 - 1, force=True) == 0
+    assert len(llm.calls) == 1
+    assert f"[stickers] describe_deferred file=a.png failures=1 retry_after={retry_after(600)}" in caplog.text
+    # 满 10 分钟后重试；再次失败后间隔加倍为 20 分钟
+    assert library.scan(TEST_NOW + 600, force=True) == 0
+    assert library.scan(TEST_NOW + 1800 - 1, force=True) == 0
+    assert len(llm.calls) == 2
+    assert library.scan(TEST_NOW + 1800, force=True) == 0
+    # 第三次失败后间隔 40 分钟；到时间后重试成功，文件进入清单
+    assert library.scan(TEST_NOW + 4200 - 1, force=True) == 0
+    assert len(llm.calls) == 3
+    assert library.scan(TEST_NOW + 4200, force=True) == 1
+    assert len(llm.calls) == 4
+    # 每次失败都留下带下次重试时间的日志
+    assert f"[stickers] describe_deferred file=a.png failures=2 retry_after={retry_after(1800)}" in caplog.text
+    assert f"[stickers] describe_deferred file=a.png failures=3 retry_after={retry_after(4200)}" in caplog.text
+    assert library.catalog() == [{"id": 1, "description": "一只开心跳舞的猫", "tags": ["开心", "猫", "跳舞"]}]
+
+
+def test_the_retry_delay_is_capped_at_six_hours(tmp_path, db, caplog):
+    # 退避间隔最长 6 小时：连续失败的次数再多，文件也不会被无限期搁置
+    _put(tmp_path, "a.png")
+    llm = FakeLLM(*["看不懂"] * 8)
+    library = _library(tmp_path, db, llm)
+    now = TEST_NOW
+    scan_times = []
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.stickers"):
+        for _ in range(8):
+            scan_times.append(now)
+            assert library.scan(now, force=True) == 0
+            now += 6 * 3600 + 1  # 每隔 6 小时多一点扫描一次
+    assert len(llm.calls) == 8
+    # 第 7 次失败后的间隔本应是 10 分钟 × 2^6 = 640 分钟，封顶为 6 小时
+    # （没有封顶的话，6 小时后的第 8 次扫描还没到重试时间，就不会有第 8 次调用）
+    expected = datetime.fromtimestamp(scan_times[6] + 6 * 3600).strftime("%Y-%m-%d %H:%M:%S")
+    assert f"[stickers] describe_deferred file=a.png failures=7 retry_after={expected}" in caplog.text

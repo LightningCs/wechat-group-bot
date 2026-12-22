@@ -53,12 +53,16 @@ def test_last_welcome_time_only_counts_sent_welcomes_per_group(db):
     assert db.last_welcome_time("3@chatroom") is None
 
 
-def test_recent_send_times_counts_sent_welcomes(db):
-    # 欢迎语与问答共用限流：重启后恢复限流计数时，发出去的欢迎语同样占发送额度；没发出去的和窗口之外的不算
+def test_recent_send_times_counts_sent_welcomes_and_window_replies(db):
+    # 欢迎语、窗口内回复与问答共用限流：重启后恢复限流计数时，发出去的欢迎语与窗口内回复同样占发送额度；
+    # 没发出去的、主动发言（占的是活跃额度）以及窗口之外的不算
     db.add_qa("1@chatroom", "", "新成员加入", "欢迎", 0, "welcome_sent", now=100)
     db.add_qa("1@chatroom", "", "新成员加入", "", 0, "welcome_failed", now=101)
     db.add_qa("2@chatroom", "", "新成员加入", "欢迎", 0, "welcome_sent", now=40)
-    assert db.recent_send_times(60) == [("1@chatroom", 100.0)]
+    db.add_qa("3@chatroom", "甲", "消息", "回复", 0, "conversation_answered", now=120)
+    db.add_qa("3@chatroom", "甲", "消息", "", 0, "conversation_skipped_rate_limit", now=121)
+    db.add_qa("4@chatroom", "", "主动活跃", "消息", 0, "chatter_sent", now=130)
+    assert db.recent_send_times(60) == [("1@chatroom", 100.0), ("3@chatroom", 120.0)]
 
 
 def test_recent_qa_send_times_filters_by_status(db):

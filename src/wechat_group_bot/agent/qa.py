@@ -336,9 +336,12 @@ class AnswerService:
         return strip_leading_mentions(reply)[: self._cfg.max_reply_chars] or None
 
     # ---- 统一的发送过程（问答、关键词回复、新成员欢迎共用）----
-    def send_reply(self, group_id: str, text: str, sticker_ids: list[int] = ()) -> str:
+    def send_reply(self, group_id: str, text: str, sticker_ids: list[int] = (),
+                   wait_seconds: int | None = None) -> str:
         """发送一条逻辑回复：等待随机间隔、复查免打扰、分段连续发送文字、再发送附带的表情包；整条回复只计入一次限流。
 
+        wait_seconds 是发送前要等待的秒数，缺省用限流器的随机发送间隔；对话窗口内的回复与问答共用限流器，
+        但节奏仍取 chatter.burst_gap_seconds，由调用方指定（不指定的话 20–60 秒的等待会把跟进回复拖出对话窗口）。
         发送之前先确认附件线程（表情包截图）已经结束，最多再等 ATTACHMENT_JOIN_SECONDS 秒：截图线程操作微信窗口时，
         发送回复会与它争用同一个窗口。
         返回 sent / quiet / send_failed，调用方据此决定如何记录结果：quiet 不是发送故障，
@@ -348,7 +351,7 @@ class AnswerService:
         不影响已经发出的文字，也不改变这条回复的结果；但回复里只有表情、而表情一张都没发出去时，
         群里什么也没有出现，返回 send_failed——调用方据此记为发送失败，而不是记为已回答。
         """
-        self._sleep(self._limiter.wait_seconds())
+        self._sleep(self._limiter.wait_seconds() if wait_seconds is None else wait_seconds)
         now = self._clock()
         if self._limiter.in_quiet_hours(now):
             log.info("[qa] skipped_quiet_before_send group_id=%s", group_id)

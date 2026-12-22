@@ -1,7 +1,8 @@
 """主动活跃模式：群里有新聊天时按固定节奏主动发几句话，并在随后的对话窗口里直接回复群成员的消息。
 
 对话窗口在主动发言、问答回复或关键词回复发出之后打开（见 ChatterService.open_window）。
-活跃消息与窗口内回复共用一个独立的限流器（每小时上限取 chatter.max_per_hour），不占用问答的额度；
+主动发言使用独立的活跃限流器（每小时上限取 chatter.max_per_hour），不占用问答的额度；
+窗口内的回复计入问答的每小时额度（与问答共用同一个限流器，不受问答的每分钟上限约束），重启后仍占问答额度；
 结果写入 qa_log，但状态都不是 answered，所以不会被风格进化当作问答样本。
 接入表情包库后，主动发言与窗口内回复都可以带表情包：模型在回复里单独一行写「[表情: 编号]」，
 程序在文字发出后发送对应的表情图片（见 agent/stickers.py 与 utils/text.parse_sticker_requests）。
@@ -119,14 +120,14 @@ class ChatterService:
 
     def __init__(self, db: Database, adapter: WeChatAdapter, llm: LLMClient, cfg: Config,
                  clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
-                 stickers: StickerLibrary | None = None):
+                 stickers: StickerLibrary | None = None, reply_limiter: RateLimiter | None = None):
         self._db = db
         self._llm = llm
         self._cfg = cfg
         self._clock = clock
         gap = cfg.chatter_burst_gap_seconds
-        # 活跃消息与窗口内回复走和问答相同的发送过程（发送前等待、复查免打扰、分段发送、计入限流），
-        # 但用的是另一个限流器：每小时上限取 chatter.max_per_hour，不占用问答的额度。
+        # 主动发言走和问答相同的发送过程（发送前等待、复查免打扰、分段发送、计入限流），但用的是独立的活跃限流器：
+        # 每小时上限取 chatter.max_per_hour，不占用问答的额度。
         # RateLimiter 只从 Config 里读上限，所以这里复制一份配置、把 limit 段换成活跃设置的取值；
         # 发送间隔取 burst_gap_seconds，上下界相同，发送前的等待因此是一个固定的时长
         limit_cfg = replace(cfg, per_group_hourly=cfg.chatter_max_per_hour, per_group_per_minute=CHATTER_PER_MINUTE,
@@ -134,6 +135,12 @@ class ChatterService:
         self._limiter = RateLimiter(limit_cfg)
         # 表情包库与问答共用：主动发言、窗口内回复与问答看到的是同一份表情清单
         self._sender = AnswerService(db, adapter, llm, limit_cfg, self._limiter, clock, sleep, stickers)
+        # 对话窗口内的回复计入问答的每小时额度：使用与问答共用的限流器（命令行入口传入问答在用的那个），
+        # 重启恢复问答限流时 conversation_answered 记录也会占问答额度。
+        # 没有传入时（单独使用本服务）自建一个按问答配置的限流器，计数只在本服务内生效。
+        # 注意它不按每分钟上限检查（见 converse），条数由 chatter.max_replies_per_window 限制
+        self._reply_limiter = reply_limiter if reply_limiter is not None else RateLimiter(cfg)
+        self._reply_sender = AnswerService(db, adapter, llm, cfg, self._reply_limiter, clock, sleep, stickers)
 
     # ---- 主动发言 ----
     def due(self, group_id: str, now: float) -> bool:
@@ -261,9 +268,11 @@ class ChatterService:
         """回复对话窗口内的一条消息，返回写入 qa_log 的状态。
 
         提示词的组装与发送流程和问答相同（人设、风格档案、群聊上下文，以及标出来的要回复的那条消息），
-        区别只在于它不需要 @，并且占用的是活跃额度而不是问答额度。
+        区别只在于它不需要 @。限流计入问答的每小时额度（与问答共用 reply_limiter，重启后仍占问答额度），
+        但不受问答的每分钟上限约束：一个窗口内可以连续回复几条，条数由 chatter.max_replies_per_window 限制；
+        发送前的等待仍取 chatter.burst_gap_seconds。
         """
-        allowed, reason = self._limiter.check(msg.group_id, now)
+        allowed, reason = self._reply_limiter.check(msg.group_id, now, per_minute=False)
         if not allowed:
             status = CONVERSATION_SKIPPED_QUIET if reason == "quiet" else CONVERSATION_SKIPPED_RATE_LIMIT
             return self._record_conversation(msg, "", 0, status)
@@ -292,7 +301,8 @@ class ChatterService:
         text = text[: self._cfg.max_reply_chars]
         # 只发表情的回复在问答记录里用占位符代替空回答（与问答一致，见 STICKER_ONLY_ANSWER）
         recorded = STICKER_ONLY_ANSWER if sticker_ids and not text else text
-        send_status = self._sender.send_reply(msg.group_id, text, sticker_ids)
+        send_status = self._reply_sender.send_reply(msg.group_id, text, sticker_ids,
+                                                    wait_seconds=self._cfg.chatter_burst_gap_seconds)
         if send_status != "sent":
             # 发送前复查到免打扰时段：这一条没有发出去，属于跳过而不是故障
             status = CONVERSATION_SKIPPED_QUIET if send_status == "quiet" else CONVERSATION_SEND_FAILED
@@ -303,12 +313,14 @@ class ChatterService:
 
     # ---- 限流状态恢复 ----
     def restore(self, now: float) -> None:
-        """把最近一小时内发出去的活跃消息与窗口内回复重新计入活跃限流（主循环启动时调用一次）。
+        """把最近一小时内发出去的主动消息重新计入活跃限流（主循环启动时调用一次）。
 
         与问答限流一样，活跃限流的计数只保存在内存里：不恢复的话每次重启都会清零，
         等于重启一次就多出一轮活跃额度。
+        只恢复主动发言（chatter_sent）：窗口内回复计入的是问答额度，由问答限流器在启动时从
+        recent_send_times（含 conversation_answered）恢复。
         """
-        records = self._db.recent_qa_send_times((SENT, CONVERSATION_ANSWERED), now - 3600)
+        records = self._db.recent_qa_send_times((SENT,), now - 3600)
         for group_id, sent_at in records:
             self._limiter.record(group_id, sent_at)
         # 每次启动都重新开始第一个周期：还从没检查过的群，以及上次检查早已超过一个间隔的群（如停机后重启），

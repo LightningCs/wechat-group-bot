@@ -161,10 +161,12 @@ class Database:
 
     # ---- 限流状态恢复 ----
     def recent_send_times(self, since: float) -> list[tuple[str, float]]:
-        """自 since 起每个群实际发出回复的时间 (group_id, 时间)，按时间升序；用于重启后恢复限流计数。
+        """自 since 起每个群实际发出回复的时间 (group_id, 时间)，按时间升序；用于重启后恢复问答限流计数。
 
         问答取 status='answered' 的记录，欢迎语取 status='welcome_sent' 的记录，关键词取已回复（replied=1）的命中，
-        三者都只在发送成功后才写入。
+        对话窗口内的回复取 status='conversation_answered' 的记录：它计入问答的每小时额度，重启后仍要占额度。
+        主动发言（chatter_sent）占的是独立的活跃额度，由 recent_qa_send_times 恢复，不在此列。
+        以上都只在发送成功后才写入。
         写入时间比限流器记下的发送时刻略晚（相差一次发送的耗时），恢复出的限流窗口因此最多短几秒。
         """
         rows = self._conn.execute(
@@ -175,19 +177,22 @@ class Database:
             SELECT group_id, created_at FROM qa_log
              WHERE status = 'welcome_sent' AND created_at >= ?
             UNION ALL
+            SELECT group_id, created_at FROM qa_log
+             WHERE status = 'conversation_answered' AND created_at >= ?
+            UNION ALL
             SELECT group_id, replied_at FROM keyword_hit
              WHERE replied = 1 AND replied_at >= ?
              ORDER BY sent_at
             """,
-            (since, since, since),
+            (since, since, since, since),
         ).fetchall()
         return [(str(row[0]), float(row[1])) for row in rows]
 
     def recent_qa_send_times(self, statuses: tuple[str, ...], since: float) -> list[tuple[str, float]]:
         """自 since 起、状态在 statuses 里的问答记录的 (group_id, 时间)，按时间升序。
 
-        调用方只应传入「发送成功后才写入」的状态：主动活跃的限流计数在重启后靠它恢复
-        （chatter_sent 与 conversation_answered），没发出去的记录不占额度。
+        调用方只应传入「发送成功后才写入」的状态：主动发言的活跃限流计数在重启后靠它恢复
+        （chatter_sent），没发出去的记录不占额度。
         """
         rows = self._conn.execute(
             "SELECT group_id, created_at AS sent_at FROM qa_log"

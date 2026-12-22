@@ -232,6 +232,8 @@ def test_run_passes_a_chatter_service_with_its_own_rate_limiter_to_the_runner(tm
     answer_limiter, chatter_limiter = created["args"][5], chatter._limiter
     assert chatter_limiter is not answer_limiter
     assert chatter_limiter.wait_seconds() == 9
+    # 窗口内回复计入问答的每小时额度：converse 用的发送器建在与问答共用的那个限流器上
+    assert chatter._reply_sender._limiter is answer_limiter
     for _ in range(4):
         chatter_limiter.record("1@chatroom", 1.0)
     assert chatter_limiter.check("1@chatroom", 2.0) == (False, "hourly")

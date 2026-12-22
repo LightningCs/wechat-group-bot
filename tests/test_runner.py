@@ -60,8 +60,9 @@ def make_env(tmp_path, db, keywords=KEYWORD_RULES, adapter=None, with_welcome=Fa
     welcome = (WelcomeService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None)
                if with_welcome else None)
     # 活跃服务自带独立的限流器（不与问答共用）；它使用同一个模型，所以主动发言、窗口内回复与问答按顺序消耗预设回复
+    # 与命令行入口一致：窗口内回复计入问答的每小时额度，与问答共用同一个限流器；主动发言仍用自己的活跃限流器
     chatter = (ChatterService(db, adapter, llm, cfg, clock=lambda: clock[0], sleep=lambda s: None,
-                              stickers=stickers)
+                              stickers=stickers, reply_limiter=limiter)
                if with_chatter else None)
     runner = Runner(cfg, db, adapter, qa, evolver, limiter, clock=lambda: clock[0],
                     welcome=welcome, chatter=chatter, stickers=stickers)
@@ -425,6 +426,40 @@ def test_chatter_and_answers_have_separate_hourly_quotas(tmp_path, db):
     # 问答额度只被那条回答占用；主动发言不占问答额度，问答也不占活跃额度
     assert env.qa.check_rate_limit("1@chatroom", env.clock[0]) == (False, "hourly")
     assert env.chatter._limiter.check("1@chatroom", env.clock[0]) == (True, "")
+
+
+def test_window_followup_is_answered_after_the_chatter_quota_was_used_up_before_restart(tmp_path, db):
+    # 线上问题的复现：重启前已发满 6 条主动消息（活跃额度用尽）；重启后 @ 提问照常回答，
+    # 紧接着的窗口内跟进消息计入问答的每小时额度，照常得到回复。
+    # 此前窗口内回复与主动发言共用活跃额度：额度已满时跟进消息全部被记为 conversation_skipped_rate_limit
+    for offset in (1800, 1700, 1600, 1500, 1400, 1300):
+        db.add_qa("1@chatroom", "", "主动活跃", "消息", 0, "chatter_sent", now=TEST_NOW - offset)
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("回答", "跟进回复"))
+    env.runner.startup()
+    env.adapter.add(msg("@小助手 今天几号", seq=1))
+    assert env.runner.tick() == 1
+    env.clock[0] = TEST_NOW + 10
+    env.adapter.add(msg("那明天呢", seq=2, msg_time=env.clock[0] - 10))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == [("1@chatroom", "回答"), ("1@chatroom", "跟进回复")]
+    assert _statuses(db)[6:] == ["answered", "conversation_answered"]
+    # 主动发言仍受已经用尽的活跃额度约束：下一次到期检查不会再发
+    assert env.chatter._limiter.check("1@chatroom", env.clock[0]) == (False, "hourly")
+
+
+def test_window_followup_is_skipped_when_the_qa_hourly_quota_is_exhausted(tmp_path, db):
+    # 窗口内回复计入问答额度：问答的每小时额度用尽后，跟进消息记 conversation_skipped_rate_limit，也不调用模型
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("回答", "不应被用到"),
+                   limit={"min_interval_seconds": [0, 0], "per_group_hourly": 1, "per_group_per_minute": 10})
+    env.runner.startup()
+    env.adapter.add(msg("@小助手 今天几号", seq=1))
+    assert env.runner.tick() == 1
+    env.clock[0] = TEST_NOW + 10
+    env.adapter.add(msg("那明天呢", seq=2, msg_time=env.clock[0] - 10))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == [("1@chatroom", "回答")]
+    assert _statuses(db) == ["answered", "conversation_skipped_rate_limit"]
+    assert len(env.llm.calls) == 1
 
 
 def test_chatter_does_nothing_when_disabled(tmp_path, db):

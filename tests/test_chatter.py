@@ -28,13 +28,14 @@ def _scene(*texts, group=GROUP, now=TEST_NOW):
             for i, text in enumerate(texts, start=1)]
 
 
-def _make_env(tmp_path, db, adapter=None, llm=None, sleep=lambda s: None, **overrides):
+def _make_env(tmp_path, db, adapter=None, llm=None, sleep=lambda s: None, reply_limiter=None, **overrides):
     """按给定配置组装活跃服务：时钟由测试推进，默认的接入层与模型都是假实现。"""
     cfg = write_config(tmp_path, **overrides)
     clock = [TEST_NOW]
     adapter = adapter or FakeAdapter()
     llm = llm or FakeLLM(BURST_REPLY)
-    service = ChatterService(db, adapter, llm, cfg, clock=lambda: clock[0], sleep=sleep)
+    service = ChatterService(db, adapter, llm, cfg, clock=lambda: clock[0], sleep=sleep,
+                             reply_limiter=reply_limiter)
     return SimpleNamespace(cfg=cfg, clock=clock, adapter=adapter, llm=llm, service=service, db=db)
 
 
@@ -288,15 +289,45 @@ def test_converse_never_mentions_anyone_even_when_mention_asker_is_enabled(tmp_p
     assert env.service.window_replies_used(GROUP) == 2
 
 
-def test_window_replies_share_the_hourly_cap_with_chatter(tmp_path, db):
-    env = _make_env(tmp_path, db, llm=FakeLLM(BURST_REPLY, "回复一", "回复二"), chatter={"max_per_hour": 3})
-    env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥"))  # 发出 2 条
+def test_window_replies_count_against_the_qa_hourly_cap_not_the_chatter_cap(tmp_path, db):
+    # 窗口内回复计入问答的每小时额度（limit.per_group_hourly），不再与主动发言共用 chatter.max_per_hour：
+    # 活跃额度用尽（max_per_hour=2，已发 2 条）不影响窗口内回复；问答额度用尽后窗口内回复记为限流跳过，也不调用模型
+    env = _make_env(tmp_path, db, llm=FakeLLM(BURST_REPLY, "回复一", "回复二"),
+                    chatter={"max_per_hour": 2},
+                    limit={"min_interval_seconds": [0, 0], "per_group_hourly": 1})
+    env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥"))  # 发出 2 条，活跃额度用尽
     assert env.service.converse(msg("一", seq=2), [], TEST_NOW + 5) == CONVERSATION_ANSWERED
-    # 第 4 条超出 chatter.max_per_hour：不调用模型，也不发送
     assert env.service.converse(msg("二", seq=3), [], TEST_NOW + 6) == CONVERSATION_SKIPPED_RATE_LIMIT
     assert len(env.llm.calls) == 2 and len(env.adapter.sent) == 3
     # 没有发出去的回复不占对话窗口的回复条数
     assert env.service.window_replies_used(GROUP) == 1
+
+
+def test_window_replies_are_not_bound_by_the_qa_per_minute_cap(tmp_path, db):
+    # 窗口内回复不受问答的每分钟上限约束：每分钟 1 条的问答节奏会把窗口里的连续回复全部挡住
+    # （回答之后一分钟内就进不了下一条），窗口内的条数由 max_replies_per_window 限制
+    env = _make_env(tmp_path, db, llm=FakeLLM(BURST_REPLY, "回复一", "回复二", "回复三"),
+                    limit={"min_interval_seconds": [0, 0], "per_group_per_minute": 1,
+                           "per_group_hourly": 5})
+    env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥"))
+    assert env.service.converse(msg("一", seq=2), [], TEST_NOW + 5) == CONVERSATION_ANSWERED
+    assert env.service.converse(msg("二", seq=3), [], TEST_NOW + 6) == CONVERSATION_ANSWERED
+    assert env.service.converse(msg("三", seq=4), [], TEST_NOW + 7) == CONVERSATION_ANSWERED
+    assert env.service.window_replies_used(GROUP) == 3
+    # 窗口内回复计入的是问答限流器：随后一分钟内的问答提问照常受每分钟上限约束（窗口内回复已占用了这 1 条）
+    assert env.service._reply_limiter.check(GROUP, TEST_NOW + 8) == (False, "per_minute")
+
+
+def test_window_reply_waits_the_burst_gap_not_the_qa_send_interval(tmp_path, db):
+    # 窗口内回复与问答共用限流器，但发送前的等待仍取 chatter.burst_gap_seconds：
+    # 问答的随机发送间隔（默认 20–60 秒）会让跟进回复拖到对话窗口结束之后才发出
+    waited = []
+    env = _make_env(tmp_path, db, llm=FakeLLM(BURST_REPLY, "回复"), sleep=waited.append,
+                    chatter={"burst_gap_seconds": 8}, limit={"min_interval_seconds": [20, 60]})
+    env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥"))
+    waited.clear()
+    assert env.service.converse(msg("在吗", seq=2), [], TEST_NOW + 5) == CONVERSATION_ANSWERED
+    assert waited == [8]
 
 
 def test_converse_failure_statuses(tmp_path, db, caplog):
@@ -406,29 +437,39 @@ def test_chatter_records_are_not_evolution_samples(tmp_path, db):
     # 活跃消息与窗口内回复不进入风格进化的问答样本：进化的依据只有「已回答」的问答和群聊样本
     assert env.db.recent_qa(10) == []
     assert env.db.count_answered_qa_since(0) == 0
-    assert env.db.recent_send_times(0) == []
+    # 窗口内回复计入问答的每小时额度：重启恢复问答限流时会从这些发送记录里把它算回来
+    assert env.db.recent_send_times(0) == [(GROUP, TEST_NOW)]
 
 
 def test_restore_rebuilds_the_hourly_cap_from_sent_records(tmp_path, db):
-    # 活跃限流的计数只存在内存里：重启后若不从发送记录恢复，每重启一次就凭空多出一轮活跃额度
+    # 活跃限流的计数只存在内存里：重启后若不从发送记录恢复，每重启一次就凭空多出一轮活跃额度。
+    # 只有主动发言（chatter_sent）占活跃额度：窗口内回复计入的是问答额度，不算在 chatter.max_per_hour 里
     for offset in (1800, 1700, 1600, 1500, 1400, 1300):
         db.add_qa(GROUP, "", "主动活跃", "消息", 0, SENT, now=TEST_NOW - offset)
     db.add_qa("2@chatroom", "甲", "消息", "回复", 0, CONVERSATION_ANSWERED, now=TEST_NOW - 10)
     db.add_qa("2@chatroom", "", "主动活跃", "", 0, FAILED, now=TEST_NOW - 10)
     db.add_qa("2@chatroom", "甲", "问", "答", 0, "answered", now=TEST_NOW - 10)
-    env = _make_env(tmp_path, db, llm=FakeLLM(BURST_REPLY, BURST_REPLY))
+    # 3@chatroom 一小时内只发过 6 条窗口内回复：它们不占活跃额度
+    for offset in (1800, 1700, 1600, 1500, 1400, 1300):
+        db.add_qa("3@chatroom", "甲", "消息", "回复", 0, CONVERSATION_ANSWERED, now=TEST_NOW - offset)
+    env = _make_env(tmp_path, db, llm=FakeLLM(BURST_REPLY, BURST_REPLY, BURST_REPLY),
+                    groups=[GROUP, "2@chatroom", "3@chatroom"])
     env.service.restore(TEST_NOW)
     # restore 会把首次运行的群标记为「刚启动」（一个周期内不主动发言）；
     # 这里要验证的是额度恢复，所以把上个周期拨回到到期之前
     db.set_setting("chatter_last_1@chatroom", str(TEST_NOW - 600))
     db.set_setting("chatter_last_2@chatroom", str(TEST_NOW - 600))
+    db.set_setting("chatter_last_3@chatroom", str(TEST_NOW - 600))
     # 1@chatroom 一小时内已发满 6 条：不调用模型
     assert env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥")) is False
     assert env.llm.calls == []
     assert _statuses(db)[-1] == SKIPPED_RATE_LIMIT
-    # 2@chatroom 一小时内只发出过 1 条窗口回复（失败的活跃和问答的发送记录不算）：照常发言
+    # 2@chatroom 一小时内只发出过 1 条窗口回复（不算活跃额度；失败的活跃和问答的发送记录也不算）：照常发言
     assert env.service.maybe_start("2@chatroom", TEST_NOW, _scene("聊点啥", group="2@chatroom")) is True
     assert [g for g, _ in env.adapter.sent] == ["2@chatroom", "2@chatroom"]
+    # 3@chatroom 一小时内发满 6 条窗口内回复：活跃额度不受影响，照常发言
+    assert env.service.maybe_start("3@chatroom", TEST_NOW, _scene("聊点啥", group="3@chatroom")) is True
+    assert [g for g, _ in env.adapter.sent] == ["2@chatroom", "2@chatroom", "3@chatroom", "3@chatroom"]
 
 
 def test_restore_starts_a_fresh_cycle_when_the_previous_one_is_overdue(tmp_path, db):

@@ -86,8 +86,9 @@ def cmd_run(args) -> int:
     qa = AnswerService(db, adapter, llm, cfg, limiter, stickers=stickers)
     evolver = Evolver(db, llm, cfg)
     welcome = WelcomeService(db, adapter, llm, cfg, limiter)
-    # 活跃服务自带独立的限流器（每小时上限取 chatter.max_per_hour）：主动发言不占用问答的发送额度
-    chatter = ChatterService(db, adapter, llm, cfg, stickers=stickers)
+    # 活跃服务自带独立的限流器（每小时上限取 chatter.max_per_hour）：主动发言不占用问答的发送额度；
+    # 对话窗口内的回复计入问答的每小时额度，传入问答与欢迎语共用的那个限流器
+    chatter = ChatterService(db, adapter, llm, cfg, stickers=stickers, reply_limiter=limiter)
     try:
         # 限流器与 AnswerService、WelcomeService 共用同一个实例：启动时恢复的限流计数才会作用到实际发送上，
         # 欢迎语也才会和问答共用每分钟、每小时的发送额度

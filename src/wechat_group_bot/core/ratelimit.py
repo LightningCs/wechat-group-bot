@@ -32,14 +32,18 @@ class RateLimiter:
             return start <= minute < end
         return minute >= start or minute < end  # 跨午夜的时段，例如 23:00-08:00
 
-    def check(self, group_id: str, now: float) -> tuple[bool, str]:
-        """返回 (是否允许发送, 原因)。原因用于写日志和 qa_log.status。"""
+    def check(self, group_id: str, now: float, *, per_minute: bool = True) -> tuple[bool, str]:
+        """返回 (是否允许发送, 原因)。原因用于写日志和 qa_log.status。
+
+        per_minute=False 时不看每分钟上限，只检查免打扰与每小时上限：对话窗口内的回复与问答共用每小时额度，
+        但每分钟 1 条的上限会让窗口里的连续回复全部被挡住，它的条数由 chatter.max_replies_per_window 限制。
+        """
         if self.in_quiet_hours(now):
             return False, "quiet"
         recent = self._recent(group_id, now)
         if len(recent) >= self._cfg.per_group_hourly:
             return False, "hourly"
-        if sum(1 for t in recent if t > now - 60) >= self._cfg.per_group_per_minute:
+        if per_minute and sum(1 for t in recent if t > now - 60) >= self._cfg.per_group_per_minute:
             return False, "per_minute"
         return True, ""
 

@@ -318,6 +318,10 @@ def test_restore_rebuilds_the_hourly_cap_from_sent_records(tmp_path, db):
     db.add_qa("2@chatroom", "甲", "问", "答", 0, "answered", now=TEST_NOW - 10)
     env = _make_env(tmp_path, db, llm=FakeLLM(BURST_REPLY, BURST_REPLY))
     env.service.restore(TEST_NOW)
+    # restore 会把首次运行的群标记为「刚启动」（一个周期内不主动发言）；
+    # 这里要验证的是额度恢复，所以把上个周期拨回到到期之前
+    db.set_setting("chatter_last_1@chatroom", str(TEST_NOW - 600))
+    db.set_setting("chatter_last_2@chatroom", str(TEST_NOW - 600))
     # 1@chatroom 一小时内已发满 6 条：不调用模型
     assert env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥")) is False
     assert env.llm.calls == []

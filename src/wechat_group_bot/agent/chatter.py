@@ -213,6 +213,11 @@ class ChatterService:
         records = self._db.recent_qa_send_times((SENT, CONVERSATION_ANSWERED), now - 3600)
         for group_id, sent_at in records:
             self._limiter.record(group_id, sent_at)
+        # 第一次运行的群还没有活跃时间：从启动时刻开始计第一个周期，
+        # 否则启动后群里出现的第一条消息就会立刻触发一轮主动发言
+        for group_id in self._cfg.groups:
+            if self._db.get_setting(_setting_key("last", group_id)) is None:
+                self._db.set_setting(_setting_key("last", group_id), str(now))
         log.info("[chatter] restored records=%s", len(records))
 
     # ---- 内部 ----

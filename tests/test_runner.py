@@ -296,7 +296,10 @@ def test_welcome_and_answers_share_the_rate_limit(tmp_path, db):
 
 def _chatter_env(tmp_path, db, *replies, **overrides):
     """接入了活跃服务的主循环环境；replies 依次是主动发言、窗口内回复与问答所消耗的模型预设回复。"""
-    return make_env(tmp_path, db, with_chatter=True, llm=FakeLLM(*replies), **overrides)
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM(*replies), **overrides)
+    # 这些测试关注「周期到期之后」的行为：预先把上个周期标记为刚好到期，启动后第一轮即可触发
+    db.set_setting("chatter_last_1@chatroom", str(TEST_NOW - env.cfg.chatter_interval_minutes * 60))
+    return env
 
 
 def _statuses(db):
@@ -304,29 +307,33 @@ def _statuses(db):
 
 
 def test_chatter_is_triggered_after_the_interval_when_the_group_has_new_samples(tmp_path, db):
-    env = _chatter_env(tmp_path, db, "主动一\n主动二", "主动三\n主动四")
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("主动一\n主动二", "主动三\n主动四"))
     env.runner.startup()
     env.adapter.add(msg("中午吃啥", seq=1))
     assert env.runner.tick() == 1
-    # 第一条群聊样本出现后主动发一轮消息；场景只取这段时间的群聊样本（发言人只有编号）
+    # 第一个周期从启动时算起：启动后不满一个间隔，即使群里已有新消息也不主动发言
+    assert env.adapter.sent == [] and env.llm.calls == []
+    # 间隔已满且这段时间群里有新消息：主动发一轮；场景只取这段时间的群聊样本（发言人只有编号）
+    env.clock[0] = TEST_NOW + 5 * 60
+    assert env.runner.tick() == 0
     assert env.adapter.sent == [("1@chatroom", "主动一"), ("1@chatroom", "主动二")]
     assert "成员" in env.llm.calls[0][1][0]["content"] and "甲" not in env.llm.calls[0][1][0]["content"]
     assert _statuses(db) == ["chatter_sent"] * 2
     # 间隔未满：群里继续有新消息也不再主动发言
-    env.clock[0] = TEST_NOW + 4 * 60
+    env.clock[0] = TEST_NOW + 8 * 60
     env.adapter.add(msg("继续聊", seq=2, msg_time=env.clock[0] - 10))
     assert env.runner.tick() == 1
     assert len(env.adapter.sent) == 2 and len(env.llm.calls) == 1
-    # 间隔已满但这段时间群里没有新消息：不发言
-    env.clock[0] = TEST_NOW + 10 * 60
-    assert env.runner.tick() == 0
-    assert len(env.adapter.sent) == 2 and len(env.llm.calls) == 1
-    # 五分钟后有新的样本：再触发一次活跃
-    env.adapter.add(msg("还在吗", seq=3, msg_time=env.clock[0] - 10))
-    assert env.runner.tick() == 1
+    # 下一个周期到期，且这段时间群里有新消息：再触发一次活跃
+    env.clock[0] = TEST_NOW + 11 * 60
+    assert env.runner.tick() == 0  # 没有新消息，但周期到期的主动发言照常发生
     assert env.adapter.sent[2:] == [("1@chatroom", "主动三"), ("1@chatroom", "主动四")]
     assert len(env.llm.calls) == 2
     assert _statuses(db) == ["chatter_sent"] * 4
+    # 间隔已满但这段时间群里没有新消息：不发言
+    env.clock[0] = TEST_NOW + 20 * 60
+    assert env.runner.tick() == 0
+    assert len(env.adapter.sent) == 4 and len(env.llm.calls) == 2
 
 
 def test_messages_inside_the_conversation_window_are_answered_without_mention(tmp_path, db):

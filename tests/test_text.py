@@ -1,4 +1,6 @@
 """文本处理小工具。"""
+import pytest
+
 from wechat_group_bot.utils.text import parse_sticker_requests, strip_leading_mentions
 
 
@@ -39,3 +41,12 @@ def test_parse_sticker_requests_only_matches_whole_lines():
     assert parse_sticker_requests("没有表情请求的普通回复") == ("没有表情请求的普通回复", [])
     # 表情请求在中间时，前后两行都保留；首尾多出来的空行去掉
     assert parse_sticker_requests("[表情: 1]\n\n好的\n\n[表情: 2]\n") == ("好的", [1, 2])
+
+
+@pytest.mark.parametrize("punctuation", ["。", "！", "!", "；", ";", "。 "])
+def test_parse_sticker_requests_tolerate_trailing_sentence_punctuation(punctuation):
+    # 模型常把表情请求当成一句话来写，句末带上标点：[表情: 3]。仍然算单独成行的表情请求，标点不留在文字里
+    assert parse_sticker_requests(f"好的\n[表情: 3]{punctuation}") == ("好的", [3])
+    assert parse_sticker_requests(f"[表情：3]{punctuation}") == ("", [3])
+    # 标点后面还有别的字时不算表情请求（这一行有正文）
+    assert parse_sticker_requests("[表情: 3]。好的") == ("[表情: 3]。好的", [])

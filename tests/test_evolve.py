@@ -1,3 +1,4 @@
+import os
 import json
 from datetime import datetime
 
@@ -127,3 +128,23 @@ def test_parse_evolve_output_accepts_code_fence():
     assert rationale == "更口语化" and profile.tone == "轻松"
     assert "【群聊样本】" in build_evolve_prompt(
         [{"sender_alias": "成员1", "text": "你好"}], [{"question": "问", "answer": "答"}])
+
+
+def test_run_deletes_sticker_screenshots_older_than_a_day(tmp_path, db):
+    # 识别收到的表情包时每次都往 media_dir 存一张截图，没有人清理会越积越多：风格进化定期清理过期数据时一并删除
+    # 超过 1 天的截图（sticker_*.png）；目录里其他文件（下载的图片、文件附件）不动
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    old = media_dir / "sticker_1.png"
+    fresh = media_dir / "sticker_2.png"
+    other = media_dir / "1@chatroom_7_h.jpg"
+    for path in (old, fresh, other):
+        path.write_bytes(b"")
+    two_days_ago = _ts(4) - 2 * 86400
+    os.utime(old, (two_days_ago, two_days_ago))
+    os.utime(other, (two_days_ago, two_days_ago))
+    os.utime(fresh, (_ts(4) - 3600, _ts(4) - 3600))
+
+    assert Evolver(db, FakeLLM(), write_config(tmp_path, storage={"media_dir": str(media_dir)})).run(_ts(4)) is None
+    assert not old.exists()
+    assert fresh.exists() and other.exists()

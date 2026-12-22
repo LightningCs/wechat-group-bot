@@ -559,6 +559,59 @@ def test_text_send_failure_skips_the_stickers(tmp_path, db):
     assert env.adapter.events == [("text", "收到")]
 
 
+def test_stickers_are_not_sent_when_quiet_hours_begin_after_the_text(tmp_path, db, caplog):
+    # 发文字与发表情之间有时间差（发送要操作微信窗口）：发表情之前再查一次免打扰时段，
+    # 进入免打扰后剩下的表情不再发。文字已经发出，回复仍记为已回答
+    env = _make_sticker_env(tmp_path, db, adapter=OrderedAdapter(), llm=FakeLLM("晚安\n[表情: 1]"))
+    env.clock[0] = _local_ts(22, 59, 59)
+    send_text = env.adapter.send_text
+
+    def slow_send_text(group_id, text):
+        # 发文字耗时较久：发完已进入免打扰时段
+        result = send_text(group_id, text)
+        env.clock[0] = _local_ts(23, 0)
+        return result
+
+    env.adapter.send_text = slow_send_text
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.qa"):
+        assert env.service.answer(msg("@小助手 晚安", seq=2, msg_time=int(env.clock[0]) - 10),
+                                  "晚安", [], now=env.clock[0]) == ANSWERED
+    assert env.adapter.events == [("text", "晚安")]
+    assert "[qa] skipped_quiet_before_sticker group_id=1@chatroom sticker_id=1" in caplog.text
+
+
+def test_a_sticker_only_reply_stops_sending_stickers_when_quiet_hours_begin(tmp_path, db, caplog):
+    # 只发表情、带有多张表情时：第一张发出后进入了免打扰时段，后面的表情同样不再发（第一张已经发出，回复仍记为已回答）
+    env = _make_sticker_env(tmp_path, db, adapter=OrderedAdapter(), llm=FakeLLM("[表情: 1]\n[表情: 2]"),
+                            stickers={"max_per_reply": 2})
+    env.clock[0] = _local_ts(22, 59, 59)
+    send_image = env.adapter.send_image
+
+    def slow_send_image(group_id, path):
+        # 发第一张表情耗时较久：发完已进入免打扰时段
+        result = send_image(group_id, path)
+        env.clock[0] = _local_ts(23, 0)
+        return result
+
+    env.adapter.send_image = slow_send_image
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.qa"):
+        assert env.service.answer(msg("@小助手 晚安", seq=2, msg_time=int(env.clock[0]) - 10),
+                                  "晚安", [], now=env.clock[0]) == ANSWERED
+    assert env.adapter.events == [("image", env.paths[1])]
+    assert "[qa] skipped_quiet_before_sticker group_id=1@chatroom sticker_id=2" in caplog.text
+
+
+def test_the_sticker_catalog_is_fetched_once_per_reply(tmp_path, db, monkeypatch):
+    # 组装系统提示词与解析回复都要知道有没有表情清单：一次回复里只向表情包库取一次清单
+    env = _make_sticker_env(tmp_path, db, llm=FakeLLM("收到\n[表情: 1]"))
+    fetched = []
+    catalog = env.service._stickers.catalog
+    monkeypatch.setattr(env.service._stickers, "catalog", lambda: fetched.append(1) or catalog())
+    assert env.service.answer(msg("@小助手 在吗", seq=2), "在吗", [], now=TEST_NOW) == ANSWERED
+    assert env.adapter.sent_images == [("1@chatroom", env.paths[1])]
+    assert len(fetched) == 1
+
+
 @pytest.mark.parametrize("max_per_reply, expected_ids", [(1, [1]), (2, [1, 2])])
 def test_at_most_max_per_reply_stickers_are_sent(tmp_path, db, max_per_reply, expected_ids):
     # 一条回复最多附带 stickers.max_per_reply 张表情，多出的请求忽略；清单的用法说明里写明了这个上限
@@ -620,7 +673,7 @@ def test_the_sticker_screenshot_label_is_dropped_with_the_image_when_falling_bac
 
 
 def test_sticker_capture_failure_only_answers_the_text(tmp_path, db, caplog):
-    # 截不到表情包（表情已不是最新消息、窗口打不开等）时照常只回答文字，并记录原因
+    # 截不到表情包（表情不在可视区、窗口打不开等）时照常只回答文字，并记录原因
     env = _make_env(tmp_path, db, stickers={"recognize_received": True})
     with caplog.at_level(logging.INFO, logger="wechat_group_bot.qa"):
         assert env.service.answer(msg("@小助手 什么意思", seq=2), "什么意思",

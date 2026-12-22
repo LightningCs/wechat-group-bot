@@ -57,7 +57,7 @@ def test_check_hints_when_images_will_be_sent_to_the_main_model(tmp_path, capsys
     # 没有单独配置视觉模型时，带图片的提问会发给 llm.model：check 命令要提示这个模型必须支持图片输入，
     # 否则用户要到带图提问失败（并退回纯文字）时才发现
     monkeypatch.setattr(cli, "_adapter_for", lambda cfg: SimpleNamespace(check=lambda: (True, "ok")))
-    monkeypatch.setattr(cli, "_llm_for", lambda cfg: SimpleNamespace(check=lambda: (True, "ok")))
+    monkeypatch.setattr(cli, "_llm_for", lambda cfg: _fake_llm())
     monkeypatch.setattr(cli, "list_detected_accounts", lambda: [])
     config = str(_config_path(tmp_path))
     assert main(["check", "--config", config]) == 0
@@ -67,6 +67,44 @@ def test_check_hints_when_images_will_be_sent_to_the_main_model(tmp_path, capsys
     config = str(_config_path(tmp_path, llm={"model": "m1", "vision_model": "v1"}))
     assert main(["check", "--config", config]) == 0
     assert "支持图片输入" not in capsys.readouterr().out
+
+
+def _fake_llm(vision_ok=True, reason=""):
+    """不依赖外部环境的替身模型网关：网关检查通过；视觉探测按参数返回通过或失败。"""
+    return SimpleNamespace(check=lambda: (True, "ok"),
+                           check_vision=lambda: (vision_ok, "ok" if vision_ok else reason))
+
+
+def test_check_probes_whether_the_vision_model_can_see_images(tmp_path, capsys, monkeypatch):
+    # check 命令除了检查微信数据库与模型网关，还实际发一张测试图片给视觉模型：网关正常、视觉模型却看不了图
+    # （模型不存在、不支持图片输入）的情况，要到带图提问时才会暴露，检查环境时就该发现
+    monkeypatch.setattr(cli, "_adapter_for", lambda cfg: SimpleNamespace(check=lambda: (True, "账号 wxid_me")))
+    monkeypatch.setattr(cli, "_llm_for", lambda cfg: _fake_llm(vision_ok=False, reason="RuntimeError: model v1 not found"))
+    monkeypatch.setattr(cli, "list_detected_accounts", lambda: [])
+    config = str(_config_path(tmp_path, llm={"model": "m1", "vision_model": "v1"}))
+    assert main(["check", "--config", config]) == 1
+    out = capsys.readouterr().out
+    assert "[通过] 微信数据库：账号 wxid_me" in out and "[通过] 模型网关：ok" in out
+    assert "[失败] 视觉模型：RuntimeError: model v1 not found" in out
+
+    # 视觉探测通过时三项都通过，退出码为 0
+    monkeypatch.setattr(cli, "_llm_for", lambda cfg: _fake_llm())
+    assert main(["check", "--config", config]) == 0
+    assert "[通过] 视觉模型：" in capsys.readouterr().out
+
+
+def test_check_keeps_going_when_a_check_raises(tmp_path, capsys, monkeypatch):
+    # 某一项检查自己抛出了异常（不应发生，但也不能因此看不到其他项的结果）：记为失败并继续
+    def broken_vision_probe():
+        raise RuntimeError("探测出错")
+
+    monkeypatch.setattr(cli, "_adapter_for", lambda cfg: SimpleNamespace(check=lambda: (True, "ok")))
+    monkeypatch.setattr(cli, "_llm_for",
+                        lambda cfg: SimpleNamespace(check=lambda: (True, "ok"), check_vision=broken_vision_probe))
+    monkeypatch.setattr(cli, "list_detected_accounts", lambda: [])
+    assert main(["check", "--config", str(_config_path(tmp_path))]) == 1
+    out = capsys.readouterr().out
+    assert "[通过] 微信数据库：ok" in out and "[失败] 视觉模型：RuntimeError: 探测出错" in out
 
 
 def _run_with_setup_logging(tmp_path, action) -> list[str]:
@@ -227,6 +265,8 @@ def test_sticker_commands(tmp_path, capsys, monkeypatch):
     out = capsys.readouterr().out
     assert "1  一只猫（猫）" in out and "cat.png" in out
     assert "2  跳舞的狗（狗、跳舞）" in out and "dog.gif" in out
+    # 每一项还列出图片的尺寸，动图加以标明
+    assert "4×3" in out and "4×4 动图" in out
 
     # remove 删除索引，同时删除目录里的图片文件（文件留着的话，下次扫描又会被加回库里）
     assert main(["stickers", "remove", "--config", config, "1"]) == 0
@@ -239,6 +279,41 @@ def test_sticker_commands(tmp_path, capsys, monkeypatch):
     assert main(["stickers", "remove", "--config", config, "1"]) == 1
     assert "没有编号 1" in capsys.readouterr().out
 
+
+def test_sticker_remove_keeps_the_record_when_the_file_cannot_be_deleted(tmp_path, capsys, monkeypatch):
+    # 先删图片文件、再删索引记录：文件删不掉（被占用、没有权限）时记录也要保留——
+    # 否则文件还在目录里，下一次扫描又把它加回库里，用户会以为删除没有生效
+    monkeypatch.chdir(tmp_path)
+    config = str(_config_path(tmp_path, stickers={"dir": "stickers"}))
+    library_dir = tmp_path / "stickers"
+    library_dir.mkdir()
+    (library_dir / "cat.png").write_bytes(png_bytes())
+    database = Database("data/bot.db")
+    database.add_sticker("cat.png", "一只猫", ["猫"], 4, 3, 0, 1)  # 库里已有一张表情
+    assert [row["file_name"] for row in database.list_stickers()] == ["cat.png"]
+    database.close()
+
+    original_unlink = Path.unlink
+
+    def unlink(path, *args, **kwargs):
+        if path.name == "cat.png":
+            raise PermissionError(13, "另一个程序正在使用此文件")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert main(["stickers", "remove", "--config", config, "1"]) == 1
+    out = capsys.readouterr().out
+    assert "未能删除" in out and "cat.png" in out
+    database = Database("data/bot.db")
+    assert [row["file_name"] for row in database.list_stickers()] == ["cat.png"]
+    database.close()
+    # 文件能删掉时：先删文件、再删记录
+    monkeypatch.setattr(Path, "unlink", original_unlink)
+    assert main(["stickers", "remove", "--config", config, "1"]) == 0
+    assert not (library_dir / "cat.png").exists()
+    database = Database("data/bot.db")
+    assert database.list_stickers() == []
+    database.close()
 
 def test_recognize_received_setting_reaches_the_adapter(tmp_path):
     # 这项配置只在命令行入口处传递：漏传的话，打开了开关也不会去截图表情包

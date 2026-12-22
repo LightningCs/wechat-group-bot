@@ -104,8 +104,16 @@ def cmd_check(args) -> int:
     cfg = load_config(args.config)
     adapter = _adapter_for(cfg)
     llm = _llm_for(cfg)
-    results = [("微信数据库", *adapter.check()), ("模型网关", *llm.check())]
-    for name, ok, detail in results:
+    # 视觉探测实际发一张测试图片给视觉模型：网关正常、模型却看不了图的情况，要到带图提问时才会暴露
+    checks = [("微信数据库", adapter.check), ("模型网关", llm.check), ("视觉模型", llm.check_vision)]
+    results = []
+    for name, check in checks:
+        try:
+            ok, detail = check()
+        except Exception as exc:
+            # 某一项检查自己出了错也不能让后面的检查结果看不到：记为失败，带着原因继续
+            ok, detail = False, f"{type(exc).__name__}: {exc}"
+        results.append((name, ok, detail))
         print(f"[{'通过' if ok else '失败'}] {name}：{detail}")
     if not cfg.llm_vision_model:
         # 没有单独配置视觉模型时，带图片的请求会发给 llm.model；它若不支持图片输入，带图的提问只能退回纯文字回答。
@@ -186,7 +194,9 @@ def cmd_stickers(args) -> int:
                 # 描述为空表示这张图还没得到描述（看图模型调用失败或返回的内容不合法），下次扫描会重试
                 description = (f"{row['description']}（{'、'.join(row['tags'])}）" if row["description"]
                                else "（等待建立索引）")
-                print(f"{row['id']:>4}  {description}  {row['file_name']}")
+                # 尺寸与是否动图取自索引（扫描时从图片本身读出），方便核对库里的图片是否正常
+                size = f"{row['width']}×{row['height']}" + (" 动图" if row["is_animated"] else "")
+                print(f"{row['id']:>4}  {description}  {row['file_name']}  {size}")
         elif args.action == "add":
             copied, indexed = StickerLibrary(db, _llm_for(cfg), cfg).add(args.paths, time.time())
             print(f"已复制 {len(copied)} 个文件到 {cfg.stickers_dir}，其中 {indexed} 个已建立索引。")
@@ -200,17 +210,18 @@ def cmd_stickers(args) -> int:
             if row is None:
                 print(f"没有编号 {args.sticker_id}")
                 return 1
-            db.delete_sticker(row["id"])
-            # 图片文件也要删掉：留着的话，下一次扫描又会把它加回库里
+            # 先删图片文件、再删索引记录：文件删不掉时记录也要保留，否则文件还在目录里，
+            # 下一次扫描又会把它加回库里，用户会以为删除没有生效
             try:
                 (Path(cfg.stickers_dir) / row["file_name"]).unlink(missing_ok=True)
             except OSError as exc:
                 log.error("[cli] sticker_file_not_removed sticker_id=%s file=%s error=%s: %s",
                           row["id"], row["file_name"], type(exc).__name__, exc)
-                print(f"已从库里删除编号 {row['id']}，但图片文件 {row['file_name']} 未能删除："
-                      "下次扫描会重新加入库，请手动删除这个文件。")
-            else:
-                print(f"已删除编号 {row['id']}（{row['file_name']}）")
+                print(f"图片文件 {row['file_name']} 未能删除，编号 {row['id']} 没有删除："
+                      "请先关闭正在使用这个文件的程序，再重试。")
+                return 1
+            db.delete_sticker(row["id"])
+            print(f"已删除编号 {row['id']}（{row['file_name']}）")
     finally:
         db.close()
     return 0

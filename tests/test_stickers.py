@@ -5,6 +5,7 @@ import io
 import json
 import logging
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -262,6 +263,39 @@ def test_add_creates_the_library_directory(tmp_path, db):
     assert [r["file_name"] for r in db.list_stickers()] == ["smile.gif"]
 
 
+# ---- add 复制失败与损坏的图片 ----
+
+def test_add_removes_the_partially_copied_file_when_copying_fails(tmp_path, db, caplog, monkeypatch):
+    # 复制中途失败（磁盘已满、源文件读一半出错）会在库里留下一个不完整的文件：不清理的话，下一次扫描会把它
+    # 当成一张损坏的图片，每次都记一条告警。复制失败时删掉写了一半的目标文件，这个文件也不算「已复制」
+    source_dir = tmp_path / "downloads"
+    source_dir.mkdir()
+    (source_dir / "half.png").write_bytes(png_bytes())
+    target = tmp_path / "stickers" / "half.png"
+
+    def failing_copy(src, dst):
+        Path(dst).write_bytes(png_bytes()[:10])  # 写了一半
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("wechat_group_bot.agent.stickers.shutil.copy2", failing_copy)
+    with caplog.at_level(logging.ERROR, logger="wechat_group_bot.stickers"):
+        assert _library(tmp_path, db, FakeLLM()).add([str(source_dir / "half.png")], TEST_NOW) == ([], 0)
+    assert "[stickers] add_copy_failed file=half.png" in caplog.text and "No space left" in caplog.text
+    assert not target.exists()
+    assert db.list_stickers() == []
+
+
+def test_add_rejects_a_copied_file_that_is_not_a_readable_image(tmp_path, db, caplog):
+    # 后缀是图片、内容却读不出来的文件（下载不完整的 GIF 等）：复制进库之后先验证能解码，不能解码的删掉、不建立索引，
+    # 并点名是哪个文件——否则用户以为已经添加成功，群里却永远发不出这张表情
+    source_dir = tmp_path / "downloads"
+    source_dir.mkdir()
+    (source_dir / "broken.png").write_bytes(b"\x89PNG\r\n\x1a\n truncated")
+    with caplog.at_level(logging.WARNING, logger="wechat_group_bot.stickers"):
+        assert _library(tmp_path, db, FakeLLM()).add([str(source_dir / "broken.png")], TEST_NOW) == ([], 0)
+    assert "[stickers] add_unreadable_image file=broken.png" in caplog.text
+    assert not (tmp_path / "stickers" / "broken.png").exists()
+    assert db.list_stickers() == []
 # ---- 扫描的时间预算与失败退避 ----
 
 def test_scan_stops_at_the_time_budget_and_finishes_the_rest_next_time(tmp_path, db, caplog):

@@ -10,8 +10,10 @@ from PIL import Image
 from tests.helpers import msg
 from wechat_group_bot.adapter import wechatauto_replica as adapter_module
 from wechat_group_bot.adapter.wechatauto_replica import TIE_OVERFETCH, WechatautoReplicaAdapter
+from wechat_group_bot.agent import qa as qa_module
 from wechat_group_bot.config import DEFAULT_MEDIA_DIR
 from wechat_group_bot.models import STICKER_MSG, GroupInfo
+from wechat_group_bot.utils import images as images_module
 
 
 class FakeRawDb:
@@ -368,6 +370,14 @@ def test_media_dir_default_has_a_single_definition():
     assert WechatautoReplicaAdapter()._media_dir is DEFAULT_MEDIA_DIR
 
 
+def test_image_suffixes_have_a_single_definition():
+    # 「哪些后缀算图片」只定义一份（utils/images.py）：接入层用它判断文件能否作为图片消息发送，
+    # 问答层用它判断下载的附件能否交给模型。两处各写一份的话，改了其中一处就会悄悄不一致
+    assert images_module.IMAGE_SUFFIXES == frozenset({".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"})
+    assert adapter_module.IMAGE_SUFFIXES is images_module.IMAGE_SUFFIXES
+    assert qa_module.IMAGE_SUFFIXES is images_module.IMAGE_SUFFIXES
+
+
 def test_media_download_failure_returns_none(adapter, media, caplog):
     # 下载失败（库抛出异常）不能让问答流程中断：返回 None 并留下带业务键的日志（异常只有接入层看得到）
     media.paths = {("image", 7): RuntimeError("图片密钥不存在")}  # local_id 为 8 的文件没有登记
@@ -522,6 +532,7 @@ class FakeStickerUia:
         self.opened: list[str] = []
         self.predicate = None
         self.match_last = None
+        self.max_scrolls = None
         self.scrolled_to_bottom = 0
 
     def ensure_window(self):
@@ -535,7 +546,7 @@ class FakeStickerUia:
         return True
 
     def find_in_message_list(self, predicate, match_last=False, max_scrolls=40):
-        self.predicate, self.match_last = predicate, match_last
+        self.predicate, self.match_last, self.max_scrolls = predicate, match_last, max_scrolls
         return self.found
 
     def scroll_message_list_to_bottom(self):
@@ -615,7 +626,7 @@ def test_capture_sticker_is_off_by_default(monkeypatch, tmp_path):
 
 
 def test_capture_sticker_crops_the_row_to_the_sticker_itself(monkeypatch, tmp_path, caplog):
-    # 打开该群会话 → 找到最新一条「动画表情」消息行 → 按它的屏幕矩形截图 → 从整行截图里裁出表情本身
+    # 打开该群会话 → 在可视区里找到最靠下一条「动画表情」消息行 → 按它的屏幕矩形截图 → 从整行截图里裁出表情本身
     # （去掉发送者的头像与昵称，它们与问题无关，也不该交给模型）→ 保存到 media_dir，返回文件路径
     uia = FakeStickerUia(("mmui::ChatBubbleItemView", "动画表情", RECT))
     grabbed: list = []
@@ -626,14 +637,16 @@ def test_capture_sticker_crops_the_row_to_the_sticker_itself(monkeypatch, tmp_pa
     assert path.startswith(str(tmp_path / "media")) and re.fullmatch(r"sticker_\d+\.png", Path(path).name)
     assert uia.opened == ["测试群"]  # 当前打开的是别的群，所以先打开目标群
     assert uia.match_last is True
-    # 谓词只认「动画表情」消息行：最新的表情包正是要截图的那一条
+    # 只在消息列表当前的可视区里找，不向历史消息翻页：翻页之后列表停在旧消息上，之后发出去的消息用户看不到
+    assert uia.max_scrolls == 0
+    # 谓词只认「动画表情」消息行：截的就是它
     assert uia.predicate("mmui::ChatBubbleItemView", "动画表情") is True
     assert uia.predicate("mmui::ChatBubbleItemView", "你好") is False
     assert uia.predicate("mmui::ChatItemView", "动画表情") is True
     # 截图区域就是消息行的屏幕矩形
     assert grabbed == [(RECT.left, RECT.top, RECT.right, RECT.bottom)]
-    # 截完把消息列表滚回底部：不然列表停在历史消息上，之后发出去的消息用户看不到
-    assert uia.scrolled_to_bottom == 1
+    # 查找不翻页，消息列表没有被翻动，也就不需要再滚回底部
+    assert uia.scrolled_to_bottom == 0
     saved = Image.open(path)
     # 裁出来的只有表情本身（四周留几像素空白）：头像的蓝色和昵称的灰色都不在里面
     assert saved.size[0] > 110 and saved.size[1] > 110
@@ -698,8 +711,8 @@ def test_capture_sticker_returns_none_when_a_step_fails(monkeypatch, tmp_path, c
         assert adapter.capture_sticker("1@chatroom") is None
     assert "[adapter] sticker_capture_failed group_id=1@chatroom" in caplog.text and reason in caplog.text
     if uia is not None:
-        # 没找到表情时列表可能已被翻到历史区，同样要滚回底部
-        assert uia.scrolled_to_bottom == 1
+        # 可视区里没有表情时也不翻动消息列表
+        assert uia.max_scrolls == 0 and uia.scrolled_to_bottom == 0
     assert grabbed_boxes == []
 
 

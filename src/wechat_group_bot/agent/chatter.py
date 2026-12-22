@@ -179,16 +179,18 @@ class ChatterService:
         version = self._db.active_style_version()
         # 人设、风格档案以及「不要使用 @、不要点名」的规则与问答共用。但主动发言的请求里只有群聊场景，
         # 没有带「本次提问」标记的消息，所以不带上「只回答带标记的那一条」这条规则（表情包清单照常附带）
-        system_prompt = self._sender.system_prompt(version, rules=RULES_WITHOUT_QUESTION_MARK)
+        # 表情清单在这一轮发言里只取一次：系统提示词、请求里的用法说明、回复的解析都要用它
+        catalog = self._sender.sticker_catalog()
+        system_prompt = self._sender.system_prompt(version, rules=RULES_WITHOUT_QUESTION_MARK, catalog=catalog)
         try:
             reply = self._llm.chat(
                 system_prompt,
-                [{"role": "user", "content": self._burst_prompt(scene_samples, bool(self._sender.sticker_catalog()))}])
+                [{"role": "user", "content": self._burst_prompt(scene_samples, bool(catalog))}])
         except Exception as exc:
             log.error("[chatter] llm_failed group_id=%s error=%s", group_id, exc)
             self._record(group_id, "", version, FAILED)
             return False
-        messages = self._burst_messages(reply)
+        messages = self._burst_messages(reply, catalog)
         if not messages:
             log.error("[chatter] llm_empty_reply group_id=%s", group_id)
             self._record(group_id, "", version, FAILED)
@@ -266,7 +268,9 @@ class ChatterService:
             status = CONVERSATION_SKIPPED_QUIET if reason == "quiet" else CONVERSATION_SKIPPED_RATE_LIMIT
             return self._record_conversation(msg, "", 0, status)
         version = self._db.active_style_version()
-        system_prompt = self._sender.system_prompt(version)
+        # 表情清单在这条回复里只取一次：系统提示词和回复的解析都要用它
+        catalog = self._sender.sticker_catalog()
+        system_prompt = self._sender.system_prompt(version, catalog=catalog)
         # 与问答一致：先给出群聊上下文，再单独标出本次要回复的那条消息，避免模型把上下文里其他人的发言也逐条回应
         messages = build_context_messages(context, self._cfg.anonymize_context)
         messages.append({"role": "user", "content": f"{QUESTION_MARK}{msg.text}"})
@@ -280,7 +284,7 @@ class ChatterService:
         # 发出去之前也去掉。回复里单独成行的表情请求（[表情: 编号]）在文字发出后再发；
         # 去掉之后既没有文字、也没有表情请求的回复，按模型没有给出回复处理
         reply = strip_leading_mentions(reply)
-        text, sticker_ids = self._sender.split_stickers(reply)
+        text, sticker_ids = self._sender.split_stickers(reply, catalog)
         if not text and not sticker_ids:
             log.error("[chatter] conversation_llm_empty_reply group_id=%s sort_seq=%s", msg.group_id, msg.sort_seq)
             return self._record_conversation(msg, "", version, CONVERSATION_LLM_FAILED)
@@ -316,13 +320,14 @@ class ChatterService:
         log.info("[chatter] restored records=%s", len(records))
 
     # ---- 内部 ----
-    def _burst_messages(self, reply: str) -> list[tuple[str, list[int]]]:
+    def _burst_messages(self, reply: str, catalog: list[dict]) -> list[tuple[str, list[int]]]:
         """把模型的回复拆成每条消息的文字与要跟着发出的表情编号。
 
         模型拿到了表情包清单时才识别表情请求；没有清单时这样的行按普通文字发送，行为与之前一致。
+        catalog 是这一轮发言开始时取好的表情清单（见 maybe_start）。
         """
         limit = self._cfg.chatter_messages_per_burst
-        if self._sender.sticker_catalog():
+        if catalog:
             return parse_burst_with_stickers(reply, limit)
         return [(line, []) for line in parse_burst(reply, limit)]
 

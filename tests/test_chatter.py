@@ -561,3 +561,19 @@ def test_burst_without_a_library_treats_marker_lines_as_plain_text(tmp_path, db)
     assert env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥")) is True
     assert env.adapter.sent == [(GROUP, "第一句"), (GROUP, "[表情: 1]")]
     assert env.adapter.sent_images == []
+
+
+def test_the_sticker_catalog_is_fetched_once_per_reply(tmp_path, db, monkeypatch):
+    # 主动发言要为「组装系统提示词」「提示里要不要说明表情怎么写」「解析回复里的表情请求」三处用到表情清单，
+    # 窗口内回复要为两处用到：每次回复只向表情包库取一次清单，而不是每处各取一次
+    env = _make_sticker_env(tmp_path, db, adapter=OrderedAdapter(),
+                            llm=FakeLLM("第一句\n[表情: 1]\n第二句", "好嘞\n[表情: 2]"))
+    fetched = []
+    catalog = env.service._sender._stickers.catalog
+    monkeypatch.setattr(env.service._sender._stickers, "catalog", lambda: fetched.append(1) or catalog())
+    assert env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥")) is True
+    assert env.adapter.events == [("text", "第一句"), ("image", env.paths[1]), ("text", "第二句")]
+    assert len(fetched) == 1
+    assert env.service.converse(msg("来个表情", seq=2), [], TEST_NOW + 5) == CONVERSATION_ANSWERED
+    assert env.adapter.events[-2:] == [("text", "好嘞"), ("image", env.paths[2])]
+    assert len(fetched) == 2

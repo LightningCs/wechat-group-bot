@@ -60,8 +60,8 @@ def png_bytes(width: int = 4, height: int = 3, color=(255, 0, 0)) -> bytes:
     return buffer.getvalue()
 
 
-def install_fake_gateway(monkeypatch) -> list[dict]:
-    """用记录参数的假模型网关替换 openai.OpenAI，返回它收到的每次请求参数。"""
+def install_fake_gateway(monkeypatch, reply="ok") -> list[dict]:
+    """用记录参数的假模型网关替换 openai.OpenAI，返回它收到的每次请求参数；reply 是网关对每次请求的回答。"""
     import openai
 
     calls: list[dict] = []
@@ -69,7 +69,7 @@ def install_fake_gateway(monkeypatch) -> list[dict]:
     class Completions:
         def create(self, **kwargs):
             calls.append(kwargs)
-            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=reply))])
 
     class Gateway:
         def __init__(self, **kwargs):

@@ -18,6 +18,7 @@ from PIL import Image, ImageChops, ImageStat
 from wechat_group_bot.config import DEFAULT_MEDIA_DIR
 from wechat_group_bot.models import (FILE_MSG, IMAGE_MSG, STICKER_MSG, SYSTEM_MSG, TEXT_MSG, GroupInfo, NewMessage,
                                      SendResult)
+from wechat_group_bot.utils.images import (IMAGE_SUFFIXES, STICKER_SCREENSHOT_PREFIX, STICKER_SCREENSHOT_SUFFIX)
 
 log = logging.getLogger("wechat_group_bot.adapter")
 
@@ -30,15 +31,11 @@ _DOCTYPE_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)", re.IGNORECASE)
 
 # 批次上限切在一组重复 sort_seq 中间时，重新取整组所用的大上限
 TIE_OVERFETCH = 5000
-# 库的 send_image 只把这些后缀当作图片粘贴进输入框，其他文件发不成图片消息
-_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"})
 # 微信消息列表里表情包消息行的名称；库的 EmojiMessage.capture 也是按它查找消息行的
 _STICKER_ROW_NAME = "动画表情"
 _STICKER_ROW_CLASS = "mmui::ChatBubbleItemView"
-# 截图表情包时：打开会话后等消息列表渲染稳定的秒数，以及在可视区找不到表情时最多向历史翻多少屏。
-# 表情只在它仍是最新消息时才截得到，所以不翻太多屏（数值与库的 EmojiMessage.capture 相同）
+# 截图表情包时，打开会话后等消息列表渲染稳定的秒数（与库的 EmojiMessage.capture 相同）
 _STICKER_SETTLE_SECONDS = 0.6
-_STICKER_MAX_SCROLLS = 8
 
 # ---- 表情截图的裁剪与检查（见 _crop_sticker_bubble、_is_black_image）----
 # 「空白像素」的判据与库的 EmojiMessage._crop_bubble_from_row 相同：很亮、且几乎不带颜色的像素是聊天气泡周围的空白
@@ -315,7 +312,7 @@ class WechatautoReplicaAdapter:
         if not image.is_file():
             log.warning("[adapter] image_file_missing group_id=%s path=%s", group_id, path)
             return SendResult(False, f"图片文件不存在：{path}")
-        if image.suffix.lower() not in _IMAGE_SUFFIXES:
+        if image.suffix.lower() not in IMAGE_SUFFIXES:
             log.warning("[adapter] image_not_an_image group_id=%s path=%s", group_id, path)
             return SendResult(False, f"不是图片文件：{path}")
         try:
@@ -330,12 +327,15 @@ class WechatautoReplicaAdapter:
         return self._send_result(response, group_id, "image_send_failed")
 
     def capture_sticker(self, group_id: str, deadline: float | None = None) -> str | None:
-        """对该群聊天窗口里最新的一条表情包消息截图，返回 PNG 文件路径（实验性）；取不到时返回 None。
+        """对该群聊天窗口里可见的最靠下一条表情包消息截图，返回 PNG 文件路径（实验性）；取不到时返回 None。
 
         微信 4.x 把表情包内容加密存放，无法从数据库取出表情文件，只能对屏幕上显示的那条消息截图，
-        做法与库的 EmojiMessage.capture 相同：打开群会话 → 用 UIA 引擎找到最新一条「动画表情」消息行 →
+        做法与库的 EmojiMessage.capture 相同：打开群会话 → 用 UIA 引擎在消息列表当前的可视区里找到最靠下的
+        一条「动画表情」消息行（不向历史消息翻页）→
         按它的屏幕矩形截图 → 从整行截图里裁出表情本身（去掉发送者的头像与昵称，见 _crop_sticker_bubble），
-        保存到 media_dir。所以只有该表情仍是这个群的最新消息时才截得到它。
+        保存到 media_dir。截到的不一定是群里最新的表情消息：表情之后又来了别的消息时，只要它还在可视区里，
+        截到的仍是这一条；被挤出可视区的表情截不到。不翻页是为了不让消息列表停在历史消息上（之后发出去的
+        消息用户看不到）。
         裁出来的画面太小或全黑（锁屏、定位到了别的文字行等）时不保存，按失败处理。
         deadline（epoch 秒）是这次截图的截止时间：每一步之后都检查，超过后不再做后面的步骤（不查找消息、不截图），
         返回 None。截图在后台线程里运行，而问答流程只在有限的时间里等它（见 agent/qa.py）：
@@ -367,18 +367,10 @@ class WechatautoReplicaAdapter:
             time.sleep(_STICKER_SETTLE_SECONDS)
             if expired("open_chat"):
                 return None
-            try:
-                found = uia.find_in_message_list(_is_sticker_row, match_last=True, max_scrolls=_STICKER_MAX_SCROLLS)
-            finally:
-                try:
-                    # 查找途中列表可能被翻到历史区：不管找没找到都滚回底部，否则之后发出去的消息用户看不到
-                    uia.scroll_message_list_to_bottom()
-                except Exception as exc:
-                    # 回滚失败不掩盖查找本身的结果（找到与否都已确定），单独记录
-                    log.warning("[adapter] sticker_list_rollback_failed group_id=%s error=%s: %s",
-                                group_id, type(exc).__name__, exc)
+            # max_scrolls=0：只在可视区里找，不向历史消息翻页。翻页之后列表停在旧消息上，之后发出去的消息用户看不到
+            found = uia.find_in_message_list(_is_sticker_row, match_last=True, max_scrolls=0)
             if found is None:
-                raise RuntimeError("没有找到动画表情消息")
+                raise RuntimeError("可视区里没有找到动画表情消息")
             _, _, rect = found
             if expired("find_in_message_list"):
                 return None
@@ -388,7 +380,7 @@ class WechatautoReplicaAdapter:
                                    f"×{rect.bottom - rect.top}）")
             if min(image.size) < _STICKER_MIN_SIDE:
                 raise RuntimeError(f"截到的内容过小（{image.width}×{image.height}），不是表情画面")
-            path = Path(self._media_dir) / f"sticker_{int(time.time() * 1000)}.png"
+            path = Path(self._media_dir) / f"{STICKER_SCREENSHOT_PREFIX}{int(time.time() * 1000)}{STICKER_SCREENSHOT_SUFFIX}"
             path.parent.mkdir(parents=True, exist_ok=True)
             image.save(path)
         except DuplicateGroupNameError:

@@ -6,7 +6,6 @@
 """
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import shutil
@@ -20,7 +19,7 @@ from PIL import Image
 from wechat_group_bot.agent.llm_client import LLMClient
 from wechat_group_bot.config import Config
 from wechat_group_bot.storage.db import Database
-from wechat_group_bot.utils.images import encode_image
+from wechat_group_bot.utils.images import encode_image, jpeg_data_url
 from wechat_group_bot.utils.text import strip_code_fence
 
 log = logging.getLogger("wechat_group_bot.stickers")
@@ -62,6 +61,17 @@ def _parse_description(reply: str) -> tuple[str, list[str]]:
     if not description:
         raise ValueError("description 不能为空")
     return description, tags
+
+
+def _image_size(path: Path) -> tuple[int, int]:
+    """打开一张图片、解码第一帧并返回它的尺寸；图片损坏或不是图片时抛出异常，由调用方记录原因。
+
+    只读文件头的话，被截断的图片要到交给模型时才暴露，所以在这里真正解码；动图也只看第一帧。
+    """
+    with Image.open(path) as image:
+        size = image.size
+        image.load()
+    return size
 
 
 class StickerLibrary:
@@ -130,7 +140,8 @@ class StickerLibrary:
         这是管理命令（stickers add）用的：不看扫描间隔，也不受 stickers.enabled 影响——
         用户可能先把表情整理进库、之后再打开开关。
         只复制受支持的图片格式；目录里已经有同名文件时不覆盖（同名文件可能已被索引并在使用，
-        覆盖会让已有的描述与图片对不上）；源文件不存在或复制失败时跳过，并记录日志。
+        覆盖会让已有的描述与图片对不上）；源文件不存在或复制失败时跳过，并记录日志（复制中途失败留下的
+        不完整文件会删掉）。复制进来的文件先确认能解码：读不出内容的文件不留在库里，也不算「已复制」。
         建立索引的是整个目录（包括之前描述失败、已到重试时间的文件），所以建立索引的文件数可能多于复制的个数；
         复制的文件较多、超出单次扫描的时间预算时，其余文件在之后的扫描里继续建立索引。
         """
@@ -147,11 +158,30 @@ class StickerLibrary:
             try:
                 shutil.copy2(source, target)
             except OSError as exc:
-                # 源文件不存在、没有读权限、磁盘已满等：只跳过这一个文件，其余的照常复制
-                log.error("[stickers] add_copy_failed file=%s error=%s: %s", source.name, type(exc).__name__, exc)
+                # 源文件不存在、没有读权限、磁盘已满等：只跳过这一个文件，其余的照常复制。
+                # 复制中途失败会留下写了一半的目标文件：删掉它，否则下一次扫描会把它当成一张损坏的图片，每次都记一条告警
+                self._discard(target, "add_copy_failed", exc, logging.ERROR)
+                continue
+            try:
+                # 复制进来的文件先确认能解码：后缀是图片、内容却不完整的文件（下载中断的 GIF 等）不留在库里，
+                # 否则用户以为添加成功了，群里却永远发不出这张表情
+                _image_size(target)
+            except Exception as exc:
+                self._discard(target, "add_unreadable_image", exc, logging.WARNING)
                 continue
             copied.append(source.name)
         return copied, self._scan(now, force=True)
+
+    @staticmethod
+    def _discard(target: Path, event: str, exc: Exception, level: int) -> None:
+        """记录一次添加失败（带文件名与原因），并删掉库里那个不能用的目标文件。"""
+        log.log(level, "[stickers] %s file=%s error=%s: %s", event, target.name, type(exc).__name__, exc)
+        try:
+            target.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            # 目标文件删不掉时库里会留下一个坏文件：记下原因，排查「为什么每次扫描都有损坏图片的告警」时能找到它
+            log.error("[stickers] add_cleanup_failed file=%s error=%s: %s",
+                      target.name, type(cleanup_error).__name__, cleanup_error)
 
     # ---- 内部 ----
     def _scan(self, now: float, force: bool) -> int:
@@ -229,10 +259,7 @@ class StickerLibrary:
         损坏的图片无法交给模型，不登记；每次扫描都会记一条日志，直到文件被替换或删除。
         """
         try:
-            with Image.open(path) as image:
-                width, height = image.size
-                # 真正解码第一帧：只读文件头的话，被截断的图片要到交给模型时才暴露；动图也只看第一帧
-                image.load()
+            width, height = _image_size(path)
         except Exception as exc:
             log.warning("[stickers] unreadable_image file=%s error=%s: %s", path.name, type(exc).__name__, exc)
             return 0
@@ -256,7 +283,7 @@ class StickerLibrary:
         if data is None:
             log.warning("[stickers] image_too_large file=%s", path.name)
             return None
-        image_url = f"data:image/jpeg;base64,{base64.b64encode(data).decode()}"
+        image_url = jpeg_data_url(data)
         try:
             reply = self._llm.chat(DESCRIBE_PROMPT, [{"role": "user", "content": [
                 {"type": "text", "text": DESCRIBE_REQUEST},

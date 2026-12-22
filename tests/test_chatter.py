@@ -50,6 +50,35 @@ def test_parse_burst_keeps_non_empty_lines_in_order_and_truncates():
     assert parse_burst("  \n\n", 2) == []
 
 
+def test_parse_burst_strips_list_markers_and_wrapping_quotes():
+    # 模型常按「1. …」「- …」的列表形式输出，有时还把整句包在引号里：序号、项目符号和引号都不是要发到群里的内容
+    reply = "1. 第一句\n2) 第二句\n（3）第三句\n- 第四句\n* 第五句\n• 第六句\n「第七句」\n“第八句”"
+    assert parse_burst(reply, 10) == ["第一句", "第二句", "第三句", "第四句", "第五句", "第六句", "第七句", "第八句"]
+
+
+def test_parse_burst_keeps_numbers_that_are_not_list_markers():
+    # 「1.5 亿」是小数、「-5 度」是负数、「*号」是按键名：都不是列表标记，不能被当成序号剥掉
+    assert parse_burst("1.5亿人\n-5度\n*号键\n2024. 年份", 5) == ["1.5亿人", "-5度", "*号键", "2024. 年份"]
+
+
+def test_parse_burst_drops_preambles_unless_they_are_the_only_line():
+    # 「好的，以下是…」这类开场白只起引出作用，本身不是要发的消息；后面的内容才是
+    assert parse_burst("好的，以下是两条消息：\n第一句\n第二句", 5) == ["第一句", "第二句"]
+    assert parse_burst("以下是几条建议：\n第一句", 5) == ["第一句"]
+    # 开场白与内容写在同一行时整行都保留（去掉会丢掉内容）
+    assert parse_burst("以下是今天的天气：晴", 5) == ["以下是今天的天气：晴"]
+    # 整段回复只有一句开场白时照常发出：宁可发一句开场白，也不发空消息
+    assert parse_burst("好的，以下是我想说的：", 5) == ["好的，以下是我想说的："]
+
+
+def test_parse_burst_never_emits_empty_lines_or_mentions():
+    # 只有序号、符号或 @ 的行没有内容，不发；模型在开头 @ 了人的，去掉 @ 之后发送
+    assert parse_burst("1.\n2) \n-\n• \n", 5) == []
+    # 序号、引号与 @ 可以叠加在同一行：三者都去掉之后才发送
+    assert parse_burst("1. @甲 第一句\n@乙\n「@丙 第二句」\n第三句", 5) == ["第一句", "第二句", "第三句"]
+    assert parse_burst("@乙", 5) == []
+
+
 def test_burst_is_generated_from_the_scene_and_sent_line_by_line(tmp_path, db):
     env = _make_env(tmp_path, db)
     assert env.service.maybe_start(GROUP, TEST_NOW, _scene("中午吃什么", "楼下那家面馆")) is True
@@ -209,6 +238,28 @@ def test_converse_replies_without_mention_and_counts_the_reply(tmp_path, db):
     assert _qa_rows(db)[-1] == ("甲", "那家店几点关门", "窗口回复", 0, CONVERSATION_ANSWERED)
     assert env.service.window_replies_used(GROUP) == 1
     assert env.service.converse(msg("谢谢", seq=8), [], TEST_NOW + 6) == CONVERSATION_ANSWERED
+    assert env.service.window_replies_used(GROUP) == 2
+
+
+def test_burst_messages_never_start_with_a_mention(tmp_path, db):
+    # 主动发言不点名：模型若在开头 @ 了人（或按列表编号输出），发出去之前去掉
+    env = _make_env(tmp_path, db, llm=FakeLLM("1. @甲 第一句\n@乙 第二句"))
+    assert env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥")) is True
+    assert env.adapter.sent == [(GROUP, "第一句"), (GROUP, "第二句")]
+
+
+def test_converse_never_mentions_anyone_even_when_mention_asker_is_enabled(tmp_path, db):
+    # 对话窗口内的回复不需要 @：即使打开了 qa.mention_asker（它只用于问答），或模型自己在开头 @ 了人，
+    # 发出去的回复也不以 @ 开头；去掉之后没有内容的回复不发送，记为生成失败
+    env = _make_env(tmp_path, db, llm=FakeLLM(BURST_REPLY, "@甲 回复", "回复", "@乙"),
+                    qa={"mention_asker": True})
+    env.service.maybe_start(GROUP, TEST_NOW, _scene("在聊"))
+    assert env.service.converse(msg("在吗", seq=7), [], TEST_NOW + 5) == CONVERSATION_ANSWERED
+    assert env.service.converse(msg("谢谢", seq=8), [], TEST_NOW + 6) == CONVERSATION_ANSWERED
+    assert env.adapter.sent[-2:] == [(GROUP, "回复"), (GROUP, "回复")]
+    assert _qa_rows(db)[-1][:3] == ("甲", "谢谢", "回复")
+    assert env.service.converse(msg("还在吗", seq=9), [], TEST_NOW + 7) == CONVERSATION_LLM_FAILED
+    assert env.adapter.sent[-1] == (GROUP, "回复")
     assert env.service.window_replies_used(GROUP) == 2
 
 

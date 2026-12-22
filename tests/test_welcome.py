@@ -185,6 +185,15 @@ def test_welcome_is_cut_to_max_reply_chars(tmp_path, db):
     assert env.adapter.sent == [("1@chatroom", WELCOME_TEXT[:5])]
 
 
+def test_welcome_never_starts_with_a_mention(tmp_path, db):
+    # 欢迎语要求不点名、不使用 @，但模型仍可能在开头 @ 新成员：发出去之前去掉；去掉之后没有内容的按生成失败处理
+    env = _make_env(tmp_path, db, llm=FakeLLM("@乙 欢迎加入！有不懂的随时问我。", "@乙"))
+    assert env.service.welcome(_join(seq=1), now=TEST_NOW) == SENT
+    assert env.adapter.sent == [("1@chatroom", "欢迎加入！有不懂的随时问我。")]
+    assert env.service.welcome(_join(seq=1, group="2@chatroom"), now=TEST_NOW) == FAILED
+    assert len(env.adapter.sent) == 1
+
+
 def test_welcome_can_be_turned_off(tmp_path, db):
     env = _make_env(tmp_path, db, welcome={"enabled": False})
     assert env.service.welcome(_join(), now=TEST_NOW) is None

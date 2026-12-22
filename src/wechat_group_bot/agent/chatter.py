@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from dataclasses import replace
 from typing import Callable
@@ -18,6 +19,7 @@ from wechat_group_bot.config import Config
 from wechat_group_bot.core.ratelimit import RateLimiter
 from wechat_group_bot.models import NewMessage
 from wechat_group_bot.storage.db import Database
+from wechat_group_bot.utils.text import strip_leading_mentions
 
 log = logging.getLogger("wechat_group_bot.chatter")
 
@@ -39,13 +41,46 @@ LOGGED_QUESTION = "主动活跃"
 CHATTER_PER_MINUTE = 60
 
 
-def parse_burst(reply: str, limit: int) -> list[str]:
-    """把模型「一行一条」的输出解析成要发送的消息：去掉每行的首尾空白，丢弃空行，超过 limit 条时只取前面的。
+# 列表序号与项目符号。数字或括号编号后面不能再紧跟数字（「1.5 亿」是小数）；
+# 短横线、星号等符号后面必须是空白或行尾（「-5 度」是负数、「*号」是按键名）：这些都不是序号
+_LIST_MARKER = re.compile(r"^(?:\d{1,3}[.、)）](?!\d)|[（(]\d{1,3}[)）]|[-*•·](?=\s|$))\s*")
+# 包裹整句的成对引号
+_QUOTE_PAIRS = (("「", "」"), ("『", "』"), ("“", "”"), ("‘", "’"), ('"', '"'), ("'", "'"))
+# 开场白：「好的，以下是…」「以下是…」只起引出作用，以冒号、逗号等停顿标点结尾（或除此之外没有别的内容），
+# 真正要发的消息在后面的行里
+_PREAMBLE = re.compile(
+    r"^(?:好的|当然|没问题|嗯|来|那)?[，,：:、\s]*(?:以下|下面)(?:是|为)(?:[^。！？!?]*[：:，,、]\s*|\s*)$")
 
+
+def _clean_line(line: str) -> str:
+    """去掉一行开头的 @、列表序号和包裹整句的引号。
+
+    三者可以叠加出现（如「1. @甲 「第一句」」），所以反复清理到内容不再变化为止。
+    """
+    cleaned = strip_leading_mentions(line)
+    while True:
+        stripped = _LIST_MARKER.sub("", cleaned).strip()
+        for opening, closing in _QUOTE_PAIRS:
+            if len(stripped) >= 2 and stripped.startswith(opening) and stripped.endswith(closing):
+                stripped = stripped[1:-1].strip()
+                break
+        stripped = strip_leading_mentions(stripped)
+        if stripped == cleaned:
+            return cleaned
+        cleaned = stripped
+
+
+def parse_burst(reply: str, limit: int) -> list[str]:
+    """把模型「一行一条」的输出解析成可以直接发送的消息，最多 limit 条（超过时只取前面的）。
+
+    每一行先清理（见 _clean_line）并丢弃空行，不会产生空消息。
+    只起引出作用的开场白（「好的，以下是…」）也丢弃；但整段回复只有开场白时照常保留，
+    宁可发一句开场白，也不发空消息。
     模型可能多输出几行或夹带空行：条数以配置的 messages_per_burst 为准，不采用模型自己数出来的条数。
     """
-    lines = [line.strip() for line in reply.splitlines()]
-    return [line for line in lines if line][:limit]
+    lines = [line for line in map(_clean_line, reply.splitlines()) if line]
+    messages = [line for line in lines if not _PREAMBLE.match(line)]
+    return (messages or lines)[:limit]
 
 
 def _setting_key(name: str, group_id: str) -> str:
@@ -193,13 +228,15 @@ class ChatterService:
             log.error("[chatter] conversation_llm_failed group_id=%s sort_seq=%s error=%s",
                       msg.group_id, msg.sort_seq, exc)
             return self._record_conversation(msg, "", version, CONVERSATION_LLM_FAILED)
+        # 对话窗口内的回复不 @ 任何人：即使打开了 qa.mention_asker（它只用于问答），或模型顺着上下文在开头 @ 了人，
+        # 发出去之前也去掉。去掉之后没有内容的回复，按模型没有给出回复处理
+        reply = strip_leading_mentions(reply)
         if not reply:
             log.error("[chatter] conversation_llm_empty_reply group_id=%s sort_seq=%s", msg.group_id, msg.sort_seq)
             return self._record_conversation(msg, "", version, CONVERSATION_LLM_FAILED)
 
         reply = reply[: self._cfg.max_reply_chars]
-        text = f"@{msg.sender_name} {reply}" if self._cfg.mention_asker and msg.sender_name else reply
-        send_status = self._sender.send_reply(msg.group_id, text)
+        send_status = self._sender.send_reply(msg.group_id, reply)
         if send_status != "sent":
             # 发送前复查到免打扰时段：这一条没有发出去，属于跳过而不是故障
             status = CONVERSATION_SKIPPED_QUIET if send_status == "quiet" else CONVERSATION_SEND_FAILED

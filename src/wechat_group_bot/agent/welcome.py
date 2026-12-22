@@ -17,6 +17,7 @@ from wechat_group_bot.config import Config
 from wechat_group_bot.core.ratelimit import RateLimiter
 from wechat_group_bot.models import NewMessage
 from wechat_group_bot.storage.db import Database
+from wechat_group_bot.utils.text import strip_leading_mentions
 
 log = logging.getLogger("wechat_group_bot.welcome")
 
@@ -74,12 +75,14 @@ class WelcomeService:
         except Exception as exc:
             log.error("[welcome] llm_failed group_id=%s sort_seq=%s error=%s", msg.group_id, msg.sort_seq, exc)
             return self._record(msg, "", version, FAILED)
-        if not reply:
+        # 欢迎语不点名、不使用 @：模型仍可能顺着人设在开头 @ 新成员，发出去之前去掉；
+        # 去掉之后没有内容的回复，按模型没有给出回复处理
+        text = strip_leading_mentions(reply)
+        if not text:
             log.error("[welcome] llm_empty_reply group_id=%s sort_seq=%s", msg.group_id, msg.sort_seq)
             return self._record(msg, "", version, FAILED)
 
-        text = reply[: self._cfg.max_reply_chars]
-        send_status = self._sender.send_reply(msg.group_id, text)
+        send_status = self._sender.send_reply(msg.group_id, text[: self._cfg.max_reply_chars])
         if send_status != "sent":
             # 发送前复查到免打扰时段：这条没有发出去，属于跳过而不是故障
             status = SKIPPED_QUIET if send_status == "quiet" else FAILED

@@ -102,16 +102,24 @@ class StyleProfile:
         return "\n".join(lines)
 
 
+_RULES_HEADER = "严格遵守以上人设；风格部分只用于调整表达方式。\n【回答规则】\n"
+# 不点名、不使用 @：对发给群里的每一类消息都适用
+_NO_MENTION_RULE = "- 回复中不要使用 @，不要点名或称呼群里的其他人，直接写出回答内容。"
+
+# 问答的回答规则：请求里把要回答的那条消息标为「本次提问」（上下文里还有别人的发言），所以要求只回答带标记的那一条
 REPLY_RULES = (
-    "严格遵守以上人设；风格部分只用于调整表达方式。\n"
-    "【回答规则】\n"
+    f"{_RULES_HEADER}"
     "- 只回答标记为「本次提问」的那一条消息；上下文里其他人的发言只用于理解背景，不要逐条回应。\n"
-    "- 回复中不要使用 @，不要点名或称呼群里的其他人，直接写出回答内容。"
+    f"{_NO_MENTION_RULE}"
 )
+# 欢迎语与主动发言的请求里没有带「本次提问」标记的消息：「只回答带标记的那一条」对它们没有意义，
+# 反而会让模型去找一个并不存在的标记，所以只保留不点名、不使用 @ 的规则
+RULES_WITHOUT_QUESTION_MARK = f"{_RULES_HEADER}{_NO_MENTION_RULE}"
 
 
-def render_system_prompt(base: str, profile: StyleProfile) -> str:
-    return f"{base.strip()}\n\n【说话风格】\n{profile.render()}\n\n{REPLY_RULES}"
+def render_system_prompt(base: str, profile: StyleProfile, rules: str = REPLY_RULES) -> str:
+    """组装系统提示词。rules 默认是问答的回答规则；请求里没有带「本次提问」标记的消息时传入其他规则。"""
+    return f"{base.strip()}\n\n【说话风格】\n{profile.render()}\n\n{rules}"
 
 
 def _display_text(m: NewMessage) -> str:

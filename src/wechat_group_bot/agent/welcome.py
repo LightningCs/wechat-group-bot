@@ -11,7 +11,7 @@ from typing import Callable
 
 from wechat_group_bot.adapter.base import WeChatAdapter
 from wechat_group_bot.agent.llm_client import LLMClient
-from wechat_group_bot.agent.persona import render_system_prompt
+from wechat_group_bot.agent.persona import RULES_WITHOUT_QUESTION_MARK, render_system_prompt
 from wechat_group_bot.agent.qa import AnswerService
 from wechat_group_bot.config import Config
 from wechat_group_bot.core.ratelimit import RateLimiter
@@ -63,9 +63,11 @@ class WelcomeService:
             return self._record(msg, "", 0, status)
 
         version = self._db.active_style_version()
-        # 人设、风格档案和回答规则（包括「不要使用 @、不要点名」）与问答共用同一份系统提示词。
+        # 人设、风格档案以及「不要使用 @、不要点名」的规则与问答共用。但欢迎语的请求里没有带「本次提问」标记的消息，
+        # 所以不带上「只回答带标记的那一条」这条规则
+        system_prompt = render_system_prompt(self._cfg.system_prompt_base, self._sender.active_profile(version),
+                                             rules=RULES_WITHOUT_QUESTION_MARK)
         # 入群通知的原文不交给模型：其中的昵称由群成员随意修改，既会诱导模型点名，也可能被用来夹带指令
-        system_prompt = render_system_prompt(self._cfg.system_prompt_base, self._sender.active_profile(version))
         # 欢迎语不是提问：作为一条单独的用户消息提出要求，不带「本次提问」标记，也没有上下文消息
         prompt = (f"群里刚有新成员加入。请写一段欢迎语，欢迎刚加入的新成员。\n"
                   f"要求：{self._cfg.welcome_instruction}\n"

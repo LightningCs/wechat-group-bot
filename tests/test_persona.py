@@ -3,7 +3,8 @@ import json
 import pytest
 
 from tests.helpers import msg
-from wechat_group_bot.agent.persona import StyleProfile, build_context_messages, render_system_prompt
+from wechat_group_bot.agent.persona import (
+    RULES_WITHOUT_QUESTION_MARK, StyleProfile, build_context_messages, render_system_prompt)
 
 
 def test_profile_json_roundtrip_and_validation():
@@ -28,6 +29,15 @@ def test_render_empty_and_full_profile():
         assert part in text
     assert "严格遵守以上人设" in render_system_prompt("你是小助手", profile)
     assert "只回答标记为「本次提问」" in render_system_prompt("你是小助手", profile)
+
+
+def test_render_system_prompt_accepts_other_rules():
+    # 「只回答本次提问」只适用于请求里确实标出了「本次提问」的问答（如欢迎语、主动发言就没有这样的消息），
+    # 但「不要 @、不要点名」对发给群里的每类消息都适用
+    prompt = render_system_prompt("你是小助手", StyleProfile(), rules=RULES_WITHOUT_QUESTION_MARK)
+    assert "只回答标记为「本次提问」" not in prompt and "本次提问" not in prompt
+    assert "不要使用 @" in prompt and "不要点名" in prompt
+    assert "严格遵守以上人设" in prompt and "默认风格" in prompt
 
 
 def test_context_roles_and_anonymization():

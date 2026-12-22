@@ -70,6 +70,16 @@ def test_welcome_prompt_requires_no_naming_and_hides_the_new_member(tmp_path, db
     assert "加入了群聊" not in messages[0]["content"]
 
 
+def test_welcome_prompt_has_no_rule_about_marked_questions(tmp_path, db):
+    # 欢迎语的请求里没有带「本次提问」标记的消息：系统提示词若仍要求「只回答标记为本次提问的那一条」，
+    # 模型会去找一个并不存在的标记。不点名、不使用 @ 的规则照常保留
+    env = _make_env(tmp_path, db)
+    env.service.welcome(_join(), now=TEST_NOW)
+    system_prompt = env.llm.calls[0][0]
+    assert "本次提问" not in system_prompt
+    assert "不要使用 @" in system_prompt and "不要点名" in system_prompt
+
+
 def test_welcome_uses_configured_instruction(tmp_path, db):
     env = _make_env(tmp_path, db, welcome={"instruction": "复述群规"})
     env.service.welcome(_join(), now=TEST_NOW)

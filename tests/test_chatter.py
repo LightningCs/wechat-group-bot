@@ -104,6 +104,27 @@ def test_burst_uses_configured_instruction(tmp_path, db):
     assert "不要刷屏" not in content
 
 
+def test_burst_prompt_has_no_rule_about_marked_questions(tmp_path, db):
+    # 主动发言的请求里只有群聊场景，没有带「本次提问」标记的消息：系统提示词若仍要求
+    # 「只回答标记为本次提问的那一条」，模型会去找一个并不存在的标记。不点名、不使用 @ 的规则照常保留
+    env = _make_env(tmp_path, db)
+    env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥"))
+    system_prompt = env.llm.calls[0][0]
+    assert "本次提问" not in system_prompt
+    assert "不要使用 @" in system_prompt and "不要点名" in system_prompt
+
+
+def test_converse_prompt_keeps_the_rule_for_marked_messages(tmp_path, db):
+    # 对话窗口内的回复会把要回复的那条消息标为「本次提问」（上下文里还有别人的发言），
+    # 「只回答带标记的那一条」在这里仍然适用，规则保留
+    env = _make_env(tmp_path, db, llm=FakeLLM(BURST_REPLY, "回复"))
+    env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥"))
+    env.service.converse(msg("在吗", seq=2), [msg("在聊", seq=1)], TEST_NOW + 5)
+    system_prompt = env.llm.calls[1][0]
+    assert "只回答标记为「本次提问」" in system_prompt
+    assert "不要使用 @" in system_prompt
+
+
 def test_burst_follows_active_style_profile(tmp_path, db):
     # 主动发言按当前生效的风格档案生成：回退风格版本后，说话风格随之改变
     version = db.save_style('{"tone":"轻松幽默"}', "第一次进化", now=1)

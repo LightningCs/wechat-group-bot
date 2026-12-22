@@ -13,7 +13,8 @@ from typing import Callable
 
 from wechat_group_bot.adapter.base import WeChatAdapter
 from wechat_group_bot.agent.llm_client import LLMClient
-from wechat_group_bot.agent.persona import build_context_messages, render_system_prompt
+from wechat_group_bot.agent.persona import (
+    RULES_WITHOUT_QUESTION_MARK, build_context_messages, render_system_prompt)
 from wechat_group_bot.agent.qa import QUESTION_MARK, AnswerService
 from wechat_group_bot.config import Config
 from wechat_group_bot.core.ratelimit import RateLimiter
@@ -149,8 +150,10 @@ class ChatterService:
             return False
 
         version = self._db.active_style_version()
-        # 人设、风格档案和回答规则（包括「不要使用 @、不要点名」）与问答共用同一份系统提示词
-        system_prompt = render_system_prompt(self._cfg.system_prompt_base, self._sender.active_profile(version))
+        # 人设、风格档案以及「不要使用 @、不要点名」的规则与问答共用。但主动发言的请求里只有群聊场景，
+        # 没有带「本次提问」标记的消息，所以不带上「只回答带标记的那一条」这条规则
+        system_prompt = render_system_prompt(self._cfg.system_prompt_base, self._sender.active_profile(version),
+                                             rules=RULES_WITHOUT_QUESTION_MARK)
         try:
             reply = self._llm.chat(
                 system_prompt, [{"role": "user", "content": self._burst_prompt(scene_samples)}])

@@ -242,11 +242,21 @@ class ChatterService:
         """
         if self._limiter.in_quiet_hours(now):
             return None
+        self._db.set_setting(_setting_key("window_replies", group_id), "0")
+        return self._extend_window(group_id, now)
+
+    def _extend_window(self, group_id: str, now: float) -> float | None:
+        """把已有对话窗口的截止时间至少延到 now + listen_seconds（只延长、不缩短），返回截止时间。
+
+        窗口内每发出一条回复都会调用：对话还在继续时，从这条回复发出后重新计 listen_seconds 秒。
+        若只按窗口打开的时刻计时，来回聊了几句之后窗口就到期了，紧接着的下一句话反而得不到回复。
+        """
+        if self._limiter.in_quiet_hours(now):
+            return None
         end = now + self._cfg.chatter_listen_seconds
         current = self._db.get_setting(_setting_key("window_end", group_id))
         if current is not None:
             end = max(end, float(current))
-        self._db.set_setting(_setting_key("window_replies", group_id), "0")
         self._db.set_setting(_setting_key("window_end", group_id), str(end))
         return end
 
@@ -310,6 +320,8 @@ class ChatterService:
             return self._record_conversation(msg, recorded, version, status)
         self._db.set_setting(_setting_key("window_replies", msg.group_id),
                              str(self.window_replies_used(msg.group_id) + 1))
+        # 窗口随最后一条回复续期：聊得下去就一直保持开启，静默满 listen_seconds 秒才结束
+        self._extend_window(msg.group_id, self._clock())
         return self._record_conversation(msg, recorded, version, CONVERSATION_ANSWERED)
 
     # ---- 限流状态恢复 ----

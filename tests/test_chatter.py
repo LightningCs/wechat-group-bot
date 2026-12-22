@@ -284,6 +284,23 @@ def test_converse_reads_a_nearby_sticker_screenshot(tmp_path, db):
     assert env.adapter.sent[-1] == (GROUP, "窗口回复")
 
 
+def test_each_consecutive_reply_extends_the_conversation_window(tmp_path, db):
+    # 对话窗口随每一条回复续期：回复完之后再等满 listen_seconds 秒才结束，不再按窗口打开的时刻计时
+    env = _make_env(tmp_path, db, llm=FakeLLM(BURST_REPLY, "回复一"))
+    assert env.service.maybe_start(GROUP, TEST_NOW, _scene("在聊")) is True
+    assert env.service.in_window(GROUP, TEST_NOW + 60) is False
+    env.clock[0] = TEST_NOW + 50
+    assert env.service.converse(msg("还在吗", seq=2), [], env.clock[0]) == CONVERSATION_ANSWERED
+    # 从这条回复（TEST_NOW+50）起再续 60 秒：直到 TEST_NOW+110 才结束
+    assert env.service.in_window(GROUP, TEST_NOW + 109) is True
+    assert env.service.in_window(GROUP, TEST_NOW + 110) is False
+    # 没有发出去的回复不续期
+    env.clock[0] = TEST_NOW + 80
+    env.llm.error = RuntimeError("模型不可用")
+    assert env.service.converse(msg("嗯？", seq=3), [], env.clock[0]) == CONVERSATION_LLM_FAILED
+    assert env.service.in_window(GROUP, TEST_NOW + 110) is False
+
+
 def test_converse_reads_the_sticker_it_quotes(tmp_path, db):
     # 引用一条表情包问「你看得到吗」：问题本身就指向那条表情包，即使上下文里没有它也要截图
     env = _make_env(tmp_path, db, llm=FakeLLM(BURST_REPLY, "看得到"), stickers={"recognize_received": True})

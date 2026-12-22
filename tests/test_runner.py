@@ -357,9 +357,9 @@ def test_chatter_is_triggered_after_the_interval_when_the_group_has_new_samples(
 
 
 def test_messages_inside_the_conversation_window_are_answered_without_mention(tmp_path, db):
-    env = _chatter_env(tmp_path, db, "主动一\n主动二", "回复一", "回复二")
+    env = _chatter_env(tmp_path, db, "主动一\n主动二", "回复一", "回复二", "回复三")
     env.adapter.add(msg("中午吃啥", seq=1))
-    env.runner.tick()  # 主动发言，对话窗口从最后一条主动消息发出后开始
+    env.runner.tick()  # 主动发言，对话窗口从最后一条主动消息发出后开始（到 TEST_NOW+60）
     env.clock[0] = TEST_NOW + 10
     env.adapter.add(msg("楼下那家怎么样", seq=2))
     assert env.runner.tick() == 1
@@ -372,13 +372,18 @@ def test_messages_inside_the_conversation_window_are_answered_without_mention(tm
     env.adapter.add(msg("贵吗", seq=3))
     env.runner.tick()
     assert env.adapter.sent[-1] == ("1@chatroom", "回复二")
-    # 对话窗口结束后恢复为只响应 @：普通消息只写入样本，不再回复
+    # 窗口随最后一条回复（TEST_NOW+20）续期到 TEST_NOW+80：到 TEST_NOW+60 仍在窗口内，普通消息照常回复，
+    # 回复后窗口再续到 TEST_NOW+120；静默满 listen_seconds 后才恢复为只响应 @
     env.clock[0] = TEST_NOW + 60
-    env.adapter.add(msg("那走吧", seq=4))
+    env.adapter.add(msg("那家贵吗", seq=4))
     assert env.runner.tick() == 1
-    assert len(env.adapter.sent) == 4 and len(env.llm.calls) == 3
-    assert db.count_chat_samples_since(0) == 4
-    assert _statuses(db) == ["chatter_sent"] * 2 + ["conversation_answered"] * 2
+    assert env.adapter.sent[-1] == ("1@chatroom", "回复三")
+    env.clock[0] = TEST_NOW + 120
+    env.adapter.add(msg("那走吧", seq=5))
+    assert env.runner.tick() == 1
+    assert len(env.adapter.sent) == 5 and len(env.llm.calls) == 4
+    assert db.count_chat_samples_since(0) == 5
+    assert _statuses(db) == ["chatter_sent"] * 2 + ["conversation_answered"] * 3
 
 
 def test_quote_reply_to_a_sticker_inside_the_window_sees_the_sticker(tmp_path, db):
@@ -599,8 +604,8 @@ def test_answered_question_opens_a_conversation_window(tmp_path, db):
     assert env.runner.tick() == 1
     assert env.adapter.sent[-1] == ("1@chatroom", "回复")
     assert _statuses(db) == ["answered", "conversation_answered"]
-    # 窗口持续 chatter.listen_seconds（默认 60 秒）：之后恢复为只响应 @，普通消息只写入群聊样本
-    env.clock[0] = TEST_NOW + 60
+    # 窗口随最后一条回复（TEST_NOW+10）续期：持续到 TEST_NOW+70 才结束，之后恢复为只响应 @，普通消息只写入群聊样本
+    env.clock[0] = TEST_NOW + 70
     env.adapter.add(msg("还在吗", seq=3, msg_time=env.clock[0] - 10))
     assert env.runner.tick() == 1
     assert len(env.adapter.sent) == 2 and len(env.llm.calls) == 2

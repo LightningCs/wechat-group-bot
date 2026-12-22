@@ -8,8 +8,9 @@ from wechat_group_bot.core.keyword import match_rule
 from wechat_group_bot.core.trigger import extract_question
 from wechat_group_bot.models import FILE_MSG, IMAGE_MSG, NewMessage
 
-# 入群通知（被邀请加入、扫码加入）的系统消息正文里都带有这句话；微信可能把它包在 XML 里，所以按包含判断
-JOIN_NOTICE_TEXT = "加入了群聊"
+# 入群通知的系统消息正文里带有其中一句：被邀请加入是「加入了群聊」，扫描群二维码加入是「加入群聊」
+# （少一个「了」，两种文案不能互相包含）。微信可能把这句文案包在 XML 里，所以按包含判断
+JOIN_NOTICE_TEXTS = ("加入了群聊", "加入群聊")
 
 
 @dataclass(frozen=True)
@@ -24,7 +25,7 @@ def route(msg: NewMessage, cfg: Config) -> Route:
         return Route("ignore")
     if msg.is_system:
         # 入群通知是唯一需要回应的系统消息；其余系统消息（撤回、拍一拍等）不回复，也不写群聊样本
-        return Route("welcome") if JOIN_NOTICE_TEXT in msg.text else Route("ignore")
+        return Route("welcome") if any(notice in msg.text for notice in JOIN_NOTICE_TEXTS) else Route("ignore")
     # 图片与文件既不是提问，也不参与关键词匹配（文件名不是群友的发言）：
     # 它们只作为问答上下文，是否要看由之后提问的人决定
     if msg.msg_type in (IMAGE_MSG, FILE_MSG):

@@ -92,7 +92,7 @@ JOIN_NOTICE = '"甲"邀请"乙"加入了群聊'
 
 
 def test_route_welcome_for_join_notices(tmp_path):
-    # 入群通知（被邀请加入、扫码加入）是系统消息，正文里带有「加入了群聊」；
+    # 被邀请加入的入群通知是系统消息，正文里带有「加入了群聊」；
     # 微信也可能把这句文案包在 XML 里，所以按「包含」判断，不要求整条消息就是这句话
     cfg = write_config(tmp_path, keywords=RULES)
     assert route(msg(JOIN_NOTICE, is_system=True), cfg) == Route("welcome")
@@ -103,3 +103,13 @@ def test_route_welcome_for_join_notices(tmp_path):
     assert route(msg(JOIN_NOTICE, is_self=True), cfg).kind == "ignore"
     # 群友在普通消息里引用这句话（如转发通知原文）也不是入群通知
     assert route(msg(JOIN_NOTICE), cfg).kind == "sample"
+
+
+def test_route_welcome_for_qr_code_join_notices(tmp_path):
+    # 扫描群二维码加入的通知文案是「加入群聊」，比被邀请加入的「加入了群聊」少一个「了」：两种文案都是入群通知
+    cfg = write_config(tmp_path, keywords=RULES)
+    for text in ('"乙"通过扫描你分享的二维码加入群聊', '"乙"通过扫描"甲"分享的二维码加入群聊'):
+        assert route(msg(text, is_system=True), cfg) == Route("welcome")
+    # 退群与被移出群的通知同样带有「群聊」二字，但不是入群通知，照常忽略
+    for text in ('"乙"退出了群聊', '"乙"被移出了群聊', '"甲"将"乙"移出了群聊'):
+        assert route(msg(text, is_system=True), cfg).kind == "ignore"

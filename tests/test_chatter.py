@@ -2,12 +2,15 @@ import logging
 from datetime import datetime
 from types import SimpleNamespace
 
-from tests.helpers import TEST_NOW, FakeLLM, msg, write_config
+import pytest
+
+from tests.helpers import TEST_NOW, FakeLLM, OrderedAdapter, index_stickers, msg, write_config
 from wechat_group_bot.adapter.fake import FakeAdapter
 from wechat_group_bot.agent.chatter import (
     CONVERSATION_ANSWERED, CONVERSATION_LLM_FAILED, CONVERSATION_SEND_FAILED, CONVERSATION_SKIPPED_QUIET,
     CONVERSATION_SKIPPED_RATE_LIMIT, FAILED, SENT, SKIPPED_QUIET, SKIPPED_RATE_LIMIT, ChatterService,
     parse_burst)
+from wechat_group_bot.agent.stickers import StickerLibrary
 
 GROUP = "1@chatroom"
 # 模型按「一行一条」输出，可能夹杂空行和首尾空白
@@ -455,3 +458,83 @@ def test_chatter_rate_limiter_is_independent_and_waits_the_burst_gap(tmp_path, d
     assert limiter.check(GROUP, TEST_NOW + 1) == (False, "hourly")
     # 发送间隔取 chatter.burst_gap_seconds：上下界相同，发送前的等待因此是固定的时长
     assert limiter.wait_seconds() == 7
+
+
+# ---- 表情包 ----
+
+def _make_sticker_env(tmp_path, db, adapter=None, llm=None, **overrides):
+    """接入表情包库的活跃服务；库里预先登记了 a.png、b.gif、c.png 三张表情（编号 1、2、3）。"""
+    cfg = write_config(tmp_path, stickers={"dir": str(tmp_path / "stickers"), **overrides.pop("stickers", {})},
+                       **overrides)
+    clock = [TEST_NOW]
+    adapter = adapter or FakeAdapter()
+    llm = llm or FakeLLM(BURST_REPLY)
+    library = StickerLibrary(db, llm, cfg)
+    service = ChatterService(db, adapter, llm, cfg, clock=lambda: clock[0], sleep=lambda s: None, stickers=library)
+    paths = index_stickers(tmp_path, db, "a.png", "b.gif", "c.png")
+    return SimpleNamespace(cfg=cfg, clock=clock, adapter=adapter, llm=llm, service=service, db=db, paths=paths)
+
+
+@pytest.mark.parametrize("max_per_reply, expected_images", [(1, [1, 2]), (2, [1, 2, 3])])
+def test_burst_messages_carry_their_own_stickers(tmp_path, db, max_per_reply, expected_images):
+    # 主动发言里，表情请求写在哪条消息的下面，就跟着哪条消息发出（先发文字、再发表情）；
+    # 表情请求本身不算一条消息，不占 messages_per_burst 的条数；每条消息最多附带 max_per_reply 张
+    reply = "第一句\n[表情: 1]\n第二句\n[表情: 2]\n[表情: 3]\n第三句"
+    env = _make_sticker_env(tmp_path, db, adapter=OrderedAdapter(), llm=FakeLLM(reply),
+                            stickers={"max_per_reply": max_per_reply})
+    assert env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥")) is True
+    assert env.adapter.events == [("text", "第一句"), ("image", env.paths[1]), ("text", "第二句")] + [
+        ("image", env.paths[i]) for i in ([2] if max_per_reply == 1 else [2, 3])]
+    # 每条发出的消息各记一行；表情编号不写进问答记录
+    assert _qa_rows(db) == [("", "主动活跃", "第一句", 0, SENT), ("", "主动活跃", "第二句", 0, SENT)]
+    # 系统提示词里带着表情包清单，仍然没有「只回答本次提问」的规则
+    system_prompt, messages = env.llm.calls[0]
+    assert "1：表情1（标签1）" in system_prompt and "本次提问" not in system_prompt
+    # 请求里说明了表情请求写在所跟随的那条消息的下一行
+    assert "[表情: 编号]" in messages[0]["content"] and "下一行" in messages[0]["content"]
+
+
+def test_burst_prompt_has_no_sticker_hint_without_a_catalog(tmp_path, db):
+    env = _make_env(tmp_path, db)
+    env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥"))
+    assert "表情包" not in env.llm.calls[0][0] and "[表情:" not in env.llm.calls[0][1][0]["content"]
+
+
+def test_burst_can_start_with_a_sticker_only_message(tmp_path, db):
+    # 开头就是表情请求（上面没有可以跟随的消息）时，它自己成为一条只发表情的消息
+    env = _make_sticker_env(tmp_path, db, adapter=OrderedAdapter(), llm=FakeLLM("[表情: 3]\n第一句"))
+    assert env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥")) is True
+    assert env.adapter.events == [("image", env.paths[3]), ("text", "第一句")]
+    # 只发表情的那条消息同样记一行（回答为空），同样占一次活跃额度
+    assert _qa_rows(db) == [("", "主动活跃", "", 0, SENT), ("", "主动活跃", "第一句", 0, SENT)]
+
+
+def test_converse_sends_requested_stickers_after_the_reply(tmp_path, db):
+    # 对话窗口内的回复与问答一样：去掉表情请求行，先发文字、再发表情，合起来只计一次活跃额度
+    env = _make_sticker_env(tmp_path, db, adapter=OrderedAdapter(),
+                            llm=FakeLLM(BURST_REPLY, "好嘞\n[表情: 2]"))
+    env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥"))
+    env.adapter.events.clear()
+    used = env.service.window_replies_used(GROUP)
+    assert env.service.converse(msg("来个表情", seq=2), [msg("在聊", seq=1)], TEST_NOW + 5) == CONVERSATION_ANSWERED
+    assert env.adapter.events == [("text", "好嘞"), ("image", env.paths[2])]
+    assert _qa_rows(db)[-1] == ("甲", "来个表情", "好嘞", 0, CONVERSATION_ANSWERED)
+    assert env.service.window_replies_used(GROUP) == used + 1
+    assert "2：表情2（标签2）" in env.llm.calls[1][0]
+
+
+def test_converse_sticker_only_reply(tmp_path, db):
+    env = _make_sticker_env(tmp_path, db, adapter=OrderedAdapter(), llm=FakeLLM(BURST_REPLY, "[表情: 1]"))
+    env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥"))
+    env.adapter.events.clear()
+    assert env.service.converse(msg("来个表情", seq=2), [msg("在聊", seq=1)], TEST_NOW + 5) == CONVERSATION_ANSWERED
+    assert env.adapter.events == [("image", env.paths[1])]
+    assert _qa_rows(db)[-1] == ("甲", "来个表情", "", 0, CONVERSATION_ANSWERED)
+
+
+def test_burst_without_a_library_treats_marker_lines_as_plain_text(tmp_path, db):
+    # 没有接入表情包库时不解析表情请求：这样的行按普通文字发送（与之前的行为一致）
+    env = _make_env(tmp_path, db, llm=FakeLLM("第一句\n[表情: 1]"))
+    assert env.service.maybe_start(GROUP, TEST_NOW, _scene("聊点啥")) is True
+    assert env.adapter.sent == [(GROUP, "第一句"), (GROUP, "[表情: 1]")]
+    assert env.adapter.sent_images == []

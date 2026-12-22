@@ -1,6 +1,7 @@
 """主循环：轮询白名单群的新消息，按路由分发，推进游标，检查主动发言的时机，并按计划触发风格进化。
 
 每条消息最多处理一次：游标在处理之前就推进，处理途中进程崩溃时这条消息不会被重复处理。
+每一轮还会检查表情包目录（按扫描间隔为新文件建立索引，见 agent/stickers.py）。
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from wechat_group_bot.adapter.base import WeChatAdapter
 from wechat_group_bot.agent.chatter import ChatterService
 from wechat_group_bot.agent.evolve import Evolver
 from wechat_group_bot.agent.qa import ANSWERED, AnswerService
+from wechat_group_bot.agent.stickers import StickerLibrary
 from wechat_group_bot.agent.welcome import WelcomeService
 from wechat_group_bot.config import Config, KeywordRule
 from wechat_group_bot.core.dispatcher import route
@@ -29,7 +31,8 @@ class Runner:
     def __init__(self, cfg: Config, db: Database, adapter: WeChatAdapter, qa: AnswerService,
                  evolver: Evolver, limiter: RateLimiter, clock: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] = time.sleep,
-                 welcome: WelcomeService | None = None, chatter: ChatterService | None = None):
+                 welcome: WelcomeService | None = None, chatter: ChatterService | None = None,
+                 stickers: StickerLibrary | None = None):
         self._cfg = cfg
         self._db = db
         self._adapter = adapter
@@ -40,6 +43,7 @@ class Runner:
         self._sleep = sleep
         self._welcome = welcome
         self._chatter = chatter
+        self._stickers = stickers
 
     def startup(self) -> None:
         """启动时恢复重启前的限流计数，并以每个群当前最新的消息为起点，不处理历史消息。"""
@@ -69,6 +73,7 @@ class Runner:
                 # 单个群的轮询出错（如数据库故障）不能拖住其他群：记录完整堆栈后继续处理下一个群
                 log.exception("[runner] poll_failed group_id=%s", group_id)
         self._maybe_chatter()
+        self._maybe_scan_stickers(self._clock())
         self._maybe_evolve(self._clock())
         return handled
 
@@ -196,6 +201,20 @@ class Runner:
         if should_run:
             log.info("[runner] evolve_triggered reason=%s", reason)
             self._evolver.run(now)
+
+    def _maybe_scan_stickers(self, now: float) -> None:
+        """这一轮的消息处理完之后，按扫描间隔检查表情包目录；启动后的第一轮就会扫描一次。
+
+        没有接入表情包库（stickers 为 None）时什么都不做。是否到了扫描间隔由表情包库自己判断，
+        所以每一轮都调用它：未到间隔时直接返回，不会列目录。
+        扫描出错（如数据库故障）不能影响后面的进化检查和下一轮轮询：记录完整堆栈后继续。
+        """
+        if self._stickers is None:
+            return
+        try:
+            self._stickers.scan(now)
+        except Exception:
+            log.exception("[runner] sticker_scan_failed")
 
     @staticmethod
     def _alias(sender_id: str) -> str:

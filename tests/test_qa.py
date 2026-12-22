@@ -3,14 +3,16 @@ import io
 import logging
 import threading
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from PIL import Image
 
-from tests.helpers import TEST_NOW, FakeLLM, msg, png_bytes, write_config
+from tests.helpers import TEST_NOW, FakeLLM, OrderedAdapter, index_stickers, msg, png_bytes, write_config
 from wechat_group_bot.adapter.fake import FakeAdapter
 from wechat_group_bot.agent import qa as qa_module
+from wechat_group_bot.agent.stickers import StickerLibrary
 from wechat_group_bot.agent.qa import (ANSWERED, LLM_FAILED, SEND_FAILED, SKIPPED_QUIET,
                                        SKIPPED_RATE_LIMIT, SKIPPED_STALE, AnswerService)
 from wechat_group_bot.config import KeywordRule
@@ -437,3 +439,195 @@ def test_images_over_the_size_limit_are_skipped(tmp_path, db, caplog, monkeypatc
                                   [msg("", seq=1, msg_type="图片")], now=TEST_NOW) == ANSWERED
     assert env.llm.calls[0][1][-1] == {"role": "user", "content": "【本次提问】看图"}
     assert "[qa] attachment_image_too_large group_id=1@chatroom sort_seq=1" in caplog.text
+
+
+# ---- 回复中发表情包 ----
+
+def _make_sticker_env(tmp_path, db, adapter=None, llm=None, **overrides):
+    """接入表情包库的问答环境：库里预先登记了 a.png、b.gif、c.png 三张表情（编号 1、2、3）。"""
+    env = _make_env(tmp_path, db, adapter, llm,
+                    stickers={"dir": str(tmp_path / "stickers"), **overrides.pop("stickers", {})}, **overrides)
+    library = StickerLibrary(db, env.llm, env.cfg)
+    env.service = AnswerService(db, env.adapter, env.llm, env.cfg, env.limiter, clock=lambda: env.clock[0],
+                                sleep=lambda s: None, stickers=library)
+    env.paths = index_stickers(tmp_path, db, "a.png", "b.gif", "c.png")
+    return env
+
+
+def _answer_rows(db) -> list[tuple]:
+    return [tuple(row) for row in db._conn.execute("SELECT answer, status FROM qa_log ORDER BY id")]
+
+
+def test_reply_with_a_sticker_sends_text_then_image_and_counts_once(tmp_path, db, caplog):
+    # 模型在回复里单独一行写 [表情: 编号]：这一行从文字里去掉，先发文字、再发该编号的表情图片；
+    # 文字与表情合起来是一条逻辑回复，只计一次限流。问答记录里只存文字，表情编号记在日志里
+    env = _make_sticker_env(tmp_path, db, adapter=OrderedAdapter(), llm=FakeLLM("这个表情送给你\n[表情: 2]"))
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.qa"):
+        assert env.service.answer(msg("@小助手 逗我笑", seq=2), "逗我笑", [], now=TEST_NOW) == ANSWERED
+    assert env.adapter.events == [("text", "这个表情送给你"), ("image", env.paths[2])]
+    assert len(env.limiter._recent("1@chatroom", TEST_NOW)) == 1
+    assert _answer_rows(db) == [("这个表情送给你", ANSWERED)]
+    assert "[qa] stickers_requested group_id=1@chatroom sort_seq=2 sticker_ids=[2]" in caplog.text
+    assert "[qa] sticker_sent group_id=1@chatroom sticker_id=2" in caplog.text
+    # 系统提示词里带着表情包清单（编号：描述（标签））和用法说明
+    system_prompt, _ = env.llm.calls[0]
+    for line in ("1：表情1（标签1）", "2：表情2（标签2）", "3：表情3（标签3）"):
+        assert line in system_prompt
+    assert "[表情: 编号]" in system_prompt and "最多附带 1 张" in system_prompt
+
+
+def test_sticker_only_reply_sends_nothing_but_the_image(tmp_path, db):
+    # 回复里只有表情请求时不发文字：即使打开了 qa.mention_asker，也不会只发一句「@某人」
+    env = _make_sticker_env(tmp_path, db, adapter=OrderedAdapter(), llm=FakeLLM("[表情: 1]"),
+                            qa={"mention_asker": True})
+    assert env.service.answer(msg("@小助手 来个表情", seq=2), "来个表情", [], now=TEST_NOW) == ANSWERED
+    assert env.adapter.events == [("image", env.paths[1])]
+    # 只发表情的回复同样占一次发送额度
+    assert len(env.limiter._recent("1@chatroom", TEST_NOW)) == 1
+    assert _answer_rows(db) == [("", ANSWERED)]
+
+
+def test_unknown_or_missing_stickers_only_send_the_text(tmp_path, db, caplog):
+    # 编号不存在，或图片文件已经不在目录里：跳过这个表情并记录日志，文字照常发出，回复仍记为已回答
+    env = _make_sticker_env(tmp_path, db, adapter=OrderedAdapter(), llm=FakeLLM("好的\n[表情: 99]\n[表情: 2]"))
+    Path(env.paths[2]).unlink()
+    with caplog.at_level(logging.WARNING, logger="wechat_group_bot.qa"):
+        assert env.service.answer(msg("@小助手 求表情", seq=2), "求表情", [], now=TEST_NOW) == ANSWERED
+    assert env.adapter.events == [("text", "好的")]
+    assert "[qa] sticker_missing group_id=1@chatroom sticker_id=99" in caplog.text
+    assert "[qa] sticker_missing group_id=1@chatroom sticker_id=2" in caplog.text
+
+
+def test_an_invalid_sticker_request_does_not_use_up_the_per_reply_limit(tmp_path, db, caplog):
+    # 每条回复的张数上限按实际发出去的张数计算：模型先写了一个不存在的编号，后面那个有效的表情照常发出
+    env = _make_sticker_env(tmp_path, db, adapter=OrderedAdapter(), llm=FakeLLM("收到\n[表情: 99]\n[表情: 1]"))
+    with caplog.at_level(logging.WARNING, logger="wechat_group_bot.qa"):
+        assert env.service.answer(msg("@小助手 在吗", seq=2), "在吗", [], now=TEST_NOW) == ANSWERED
+    assert env.adapter.events == [("text", "收到"), ("image", env.paths[1])]
+    assert "[qa] sticker_missing group_id=1@chatroom sticker_id=99" in caplog.text
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_sticker_send_failure_does_not_affect_the_text(tmp_path, db, caplog, raises):
+    # 表情发不出去（接入层报告失败，或发送时抛出异常）只记录日志：文字已经发出，回复仍记为已回答
+
+    class RaisingImageAdapter(OrderedAdapter):
+        """发送图片时抛出异常（如接入层操作微信窗口失败），发送文字照常。"""
+
+        def send_image(self, group_id, path):
+            self.events.append(("image", path))
+            raise RuntimeError("窗口未找到")
+
+    env = _make_sticker_env(tmp_path, db, adapter=RaisingImageAdapter() if raises else OrderedAdapter(),
+                            llm=FakeLLM("收到\n[表情: 1]"))
+    if not raises:
+        env.adapter.image_send_should_fail = True
+    with caplog.at_level(logging.ERROR, logger="wechat_group_bot.qa"):
+        assert env.service.answer(msg("@小助手 在吗", seq=2), "在吗", [], now=TEST_NOW) == ANSWERED
+    assert env.adapter.events == [("text", "收到"), ("image", env.paths[1])]
+    assert "[qa] sticker_send_failed group_id=1@chatroom sticker_id=1" in caplog.text
+    assert ("窗口未找到" if raises else "模拟图片发送失败") in caplog.text
+    assert _answer_rows(db) == [("收到", ANSWERED)]
+
+
+def test_text_send_failure_skips_the_stickers(tmp_path, db):
+    # 文字没发出去时不接着发表情：表情是配合这句话的，单独发出来会让人莫名其妙
+    env = _make_sticker_env(tmp_path, db, adapter=OrderedAdapter(), llm=FakeLLM("收到\n[表情: 1]"))
+    env.adapter.send_should_fail = True
+    assert env.service.answer(msg("@小助手 在吗", seq=2), "在吗", [], now=TEST_NOW) == SEND_FAILED
+    assert env.adapter.events == [("text", "收到")]
+
+
+@pytest.mark.parametrize("max_per_reply, expected_ids", [(1, [1]), (2, [1, 2])])
+def test_at_most_max_per_reply_stickers_are_sent(tmp_path, db, max_per_reply, expected_ids):
+    # 一条回复最多附带 stickers.max_per_reply 张表情，多出的请求忽略；清单的用法说明里写明了这个上限
+    env = _make_sticker_env(tmp_path, db, adapter=OrderedAdapter(),
+                            llm=FakeLLM("哈哈\n[表情: 1]\n[表情: 2]\n[表情: 3]"),
+                            stickers={"max_per_reply": max_per_reply})
+    assert env.service.answer(msg("@小助手 笑一个", seq=2), "笑一个", [], now=TEST_NOW) == ANSWERED
+    expected = [("text", "哈哈")] + [("image", env.paths[i]) for i in expected_ids]
+    assert env.adapter.events == expected
+    assert f"最多附带 {max_per_reply} 张" in env.llm.calls[0][0]
+
+
+def test_no_catalog_or_parsing_without_indexed_stickers(tmp_path, db):
+    # 没有接入表情包库、库里没有已建立索引的表情，或表情包库已关闭时：系统提示词里没有清单，
+    # 回复也不做解析——模型即使写了 [表情: 编号]，也按普通文字原样发送（与之前的行为一致）
+    reply = "好的\n[表情: 1]"
+
+    def assert_plain(env):
+        assert env.service.answer(msg("@小助手 在吗", seq=2), "在吗", [], now=TEST_NOW) == ANSWERED
+        assert "【表情包】" not in env.llm.calls[0][0]
+        assert env.adapter.sent == [("1@chatroom", reply)]
+        assert env.adapter.sent_images == []
+
+    assert_plain(_make_env(tmp_path, db, llm=FakeLLM(reply)))
+    empty = _make_sticker_env(tmp_path, db, llm=FakeLLM(reply))
+    for sticker_id in empty.paths:
+        empty.db.delete_sticker(sticker_id)
+    assert_plain(empty)
+    assert_plain(_make_sticker_env(tmp_path, db, llm=FakeLLM(reply), stickers={"enabled": False}))
+
+
+# ---- 识别收到的表情包（实验性）----
+
+def test_recent_sticker_is_captured_and_sent_with_the_question(tmp_path, db):
+    # 打开识别后，提问之前紧挨着的表情包消息会被截图，截图作为图片随问题交给模型；
+    # 上下文里这条消息显示为占位符（它的内容取不出来）
+    env = _make_env(tmp_path, db, stickers={"recognize_received": True})
+    env.adapter.captured_sticker = _attachment(tmp_path, "sticker_1.png", png_bytes())
+    context = [msg("", seq=1, msg_type="动画表情"), msg("哈哈", seq=2)]
+    assert env.service.answer(msg("@小助手 这是什么表情", seq=3), "这是什么表情", context, now=TEST_NOW) == ANSWERED
+    system_prompt, messages = env.llm.calls[0]
+    assert messages[:-1] == [{"role": "user", "content": "甲: [表情包]"}, {"role": "user", "content": "甲: 哈哈"}]
+    content = messages[-1]["content"]
+    assert content[0] == {"type": "text", "text": "【本次提问】这是什么表情"}
+    assert _sent_image(content).size == (4, 3)
+
+
+def test_sticker_capture_failure_only_answers_the_text(tmp_path, db, caplog):
+    # 截不到表情包（表情已不是最新消息、窗口打不开等）时照常只回答文字，并记录原因
+    env = _make_env(tmp_path, db, stickers={"recognize_received": True})
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.qa"):
+        assert env.service.answer(msg("@小助手 什么意思", seq=2), "什么意思",
+                                  [msg("", seq=1, msg_type="动画表情")], now=TEST_NOW) == ANSWERED
+    assert env.llm.calls[0][1][-1] == {"role": "user", "content": "【本次提问】什么意思"}
+    assert "[qa] attachment_unavailable kind=sticker group_id=1@chatroom sort_seq=1" in caplog.text
+
+
+@pytest.mark.parametrize("recognize, captured", [(False, False), (True, True)])
+def test_stickers_are_captured_only_when_recognition_is_enabled(tmp_path, db, caplog, recognize, captured):
+    # 识别功能默认关闭：关闭时不去操作微信窗口，也不为截不到的表情记日志
+    env = _make_env(tmp_path, db, stickers={"recognize_received": recognize})
+    asked = []
+    env.adapter.capture_sticker = lambda group_id: asked.append(group_id) or None
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.qa"):
+        env.service.answer(msg("@小助手 什么意思", seq=2), "什么意思",
+                           [msg("", seq=1, msg_type="动画表情")], now=TEST_NOW)
+    assert asked == (["1@chatroom"] if captured else [])
+    assert ("attachment_unavailable" in caplog.text) is captured
+
+
+def test_an_image_message_takes_precedence_over_a_sticker_capture(tmp_path, db):
+    # 提问之前同时有图片和表情包时，附带能取到原图的图片，不去截图表情
+    env = _make_env(tmp_path, db, stickers={"recognize_received": True})
+    env.adapter.attachments[("1@chatroom", 2)] = _attachment(tmp_path, "shot.png", png_bytes())
+    asked = []
+    env.adapter.capture_sticker = lambda group_id: asked.append(group_id) or None
+    context = [msg("", seq=1, msg_type="动画表情"), msg("", seq=2, msg_type="图片")]
+    env.service.answer(msg("@小助手 看看", seq=3), "看看", context, now=TEST_NOW)
+    assert asked == [] and _sent_image(env.llm.calls[0][1][-1]["content"]).size == (4, 3)
+
+
+@pytest.mark.parametrize("lookback, age_minutes, captured", [(2, 5, True), (1, 5, False), (3, 6, False)])
+def test_sticker_capture_obeys_the_attachment_lookback_and_age(tmp_path, db, lookback, age_minutes, captured):
+    # 与图片、文件附件同一套范围：提问之前的最近 attachment_lookback_messages 条消息里、
+    # 距提问不超过 attachment_max_age_minutes 分钟的表情包才会被截图
+    env = _make_env(tmp_path, db, qa={"attachment_lookback_messages": lookback},
+                    stickers={"recognize_received": True})
+    asked = []
+    env.adapter.capture_sticker = lambda group_id: asked.append(group_id) or None
+    sticker = msg("", seq=1, msg_type="动画表情", msg_time=TEST_NOW - age_minutes * 60)
+    context = [sticker, msg("哈哈", seq=2)]
+    env.service.answer(msg("@小助手 什么意思", seq=3), "什么意思", context, now=TEST_NOW)
+    assert asked == (["1@chatroom"] if captured else [])

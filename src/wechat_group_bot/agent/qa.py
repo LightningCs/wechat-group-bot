@@ -10,15 +10,16 @@ from typing import Callable
 
 from wechat_group_bot.adapter.base import WeChatAdapter
 from wechat_group_bot.agent.llm_client import LLMClient
-from wechat_group_bot.agent.persona import StyleProfile, build_context_messages, render_system_prompt
+from wechat_group_bot.agent.persona import REPLY_RULES, StyleProfile, build_context_messages, render_system_prompt
+from wechat_group_bot.agent.stickers import StickerLibrary
 from wechat_group_bot.config import Config, KeywordRule
 from wechat_group_bot.core.ratelimit import RateLimiter
 from wechat_group_bot.core.trigger import is_stale
-from wechat_group_bot.models import FILE_MSG, IMAGE_MSG, NewMessage
+from wechat_group_bot.models import FILE_MSG, IMAGE_MSG, STICKER_MSG, NewMessage
 from wechat_group_bot.storage.db import Database
 from wechat_group_bot.utils.documents import SUPPORTED_SUFFIXES, extract_text
 from wechat_group_bot.utils.images import encode_image
-from wechat_group_bot.utils.text import split_text, strip_leading_mentions
+from wechat_group_bot.utils.text import parse_sticker_requests, split_text, strip_leading_mentions
 
 log = logging.getLogger("wechat_group_bot.qa")
 
@@ -43,9 +44,9 @@ ATTACHMENT_LABEL = "附件内容（节选）："
 _IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".gif"})
 
 
-def _nearest_attachments(question: NewMessage, context: list[NewMessage], lookback: int,
-                         max_age_minutes: int) -> tuple[NewMessage | None, NewMessage | None]:
-    """提问之前的最近 lookback 条消息里，距提问不超过 max_age 分钟的图片与文件，各取离提问最近的一个。
+def _nearest_attachments(question: NewMessage, context: list[NewMessage], lookback: int, max_age_minutes: int
+                         ) -> tuple[NewMessage | None, NewMessage | None, NewMessage | None]:
+    """提问之前的最近 lookback 条消息里，距提问不超过 max_age 分钟的图片、文件与表情包，各取离提问最近的一个。
 
     新旧按消息的发送时间计算，而不是按当前时间：停机后补答时，附件算不算「刚发的」只取决于它与提问的先后。
     """
@@ -53,7 +54,8 @@ def _nearest_attachments(question: NewMessage, context: list[NewMessage], lookba
     window = context[-lookback:] if lookback > 0 else []
     fresh = [m for m in window if question.msg_time - m.msg_time <= max_age_minutes * 60]
     return (next((m for m in reversed(fresh) if m.msg_type == IMAGE_MSG), None),
-            next((m for m in reversed(fresh) if m.msg_type == FILE_MSG), None))
+            next((m for m in reversed(fresh) if m.msg_type == FILE_MSG), None),
+            next((m for m in reversed(fresh) if m.msg_type == STICKER_MSG), None))
 
 
 class AnswerService:
@@ -61,7 +63,7 @@ class AnswerService:
 
     def __init__(self, db: Database, adapter: WeChatAdapter, llm: LLMClient, cfg: Config,
                  limiter: RateLimiter, clock: Callable[[], float] = time.time,
-                 sleep: Callable[[float], None] = time.sleep):
+                 sleep: Callable[[float], None] = time.sleep, stickers: StickerLibrary | None = None):
         self._db = db
         self._adapter = adapter
         self._llm = llm
@@ -69,6 +71,8 @@ class AnswerService:
         self._limiter = limiter
         self._clock = clock
         self._sleep = sleep
+        # 表情包库：接入后系统提示词附带表情清单，回复里的表情请求（[表情: 编号]）会作为图片发出。不接入时行为与之前一致
+        self._stickers = stickers
         # 最近一次附件处理线程。主循环是单线程的，只在处理提问时读写，用来保证同一时间只有一个附件线程在运行
         self._attachment_worker: threading.Thread | None = None
 
@@ -78,6 +82,7 @@ class AnswerService:
 
         提问之前紧挨着的图片与文件会随问题一并交给模型；附件拿不到时照常只回答文字，
         带图片的请求失败时也退回只带文字的请求重试一次。
+        回复里单独成行的「[表情: 编号]」是表情包请求：文字发出后再发对应的表情图片，整条回复只计一次限流。
         """
         if is_stale(msg, now, self._cfg.max_question_age_minutes):
             return self._record(msg, question, "", 0, SKIPPED_STALE)
@@ -87,25 +92,55 @@ class AnswerService:
             return self._record(msg, question, "", 0, status)
 
         version = self._db.active_style_version()
-        system_prompt = render_system_prompt(self._cfg.system_prompt_base, self.active_profile(version))
+        system_prompt = self.system_prompt(version)
         messages = build_context_messages(context, self._cfg.anonymize_context)
         # 明确标出本次要回答的提问，避免模型把上下文里其他人的发言也当作问题逐条回应
         messages.append({"role": "user", "content": self._question_content(msg, question, context)})
         reply = self._generate_reply(system_prompt, messages, msg)
         if reply is None:
             return self._record(msg, question, "", version, LLM_FAILED)
-        if not reply:
+
+        # 模型偶尔会模仿上下文的格式在回复开头写「@某人」：问答回复同样不带 @，只保留内容。
+        # 回复里的表情请求单独拿出来，在文字发出后再发；只发表情、没有文字时同样算一条有效的回复
+        text, sticker_ids = self.split_stickers(strip_leading_mentions(reply))
+        if not text and not sticker_ids:
             log.error("[qa] llm_empty_reply group_id=%s sort_seq=%s", msg.group_id, msg.sort_seq)
             return self._record(msg, question, "", version, LLM_FAILED)
-
-        # 模型偶尔会模仿上下文的格式在回复开头写「@某人」：问答回复同样不带 @，只保留内容
-        reply = strip_leading_mentions(reply)[: self._cfg.max_reply_chars]
-        text = f"@{msg.sender_name} {reply}" if self._cfg.mention_asker and msg.sender_name else reply
-        send_status = self.send_reply(msg.group_id, text)
+        text = text[: self._cfg.max_reply_chars]
+        if sticker_ids:
+            # 表情编号不写进问答记录（answer 只存文字），记在日志里便于排查「为什么发了这张图」
+            log.info("[qa] stickers_requested group_id=%s sort_seq=%s sticker_ids=%s",
+                     msg.group_id, msg.sort_seq, sticker_ids)
+        # 只发表情时没有文字可以带 @：不单独发一句「@某人」
+        outgoing = f"@{msg.sender_name} {text}" if text and self._cfg.mention_asker and msg.sender_name else text
+        send_status = self.send_reply(msg.group_id, outgoing, sticker_ids)
         if send_status != "sent":
             status = SKIPPED_QUIET if send_status == "quiet" else SEND_FAILED
-            return self._record(msg, question, reply, version, status)
-        return self._record(msg, question, reply, version, ANSWERED)
+            return self._record(msg, question, text, version, status)
+        return self._record(msg, question, text, version, ANSWERED)
+
+    def system_prompt(self, version: int, rules: str = REPLY_RULES) -> str:
+        """组装系统提示词：人设、风格档案、回答规则，以及表情包清单（表情包库里有可用的表情时）。
+
+        没有可用的表情时不附带清单：模型不知道表情包这回事，回复里也就不会有表情请求。
+        """
+        prompt = render_system_prompt(self._cfg.system_prompt_base, self.active_profile(version), rules)
+        catalog = self.sticker_catalog()
+        return f"{prompt}\n\n{self._stickers.render_catalog(catalog)}" if catalog else prompt
+
+    def sticker_catalog(self) -> list[dict]:
+        """可以交给模型挑选的表情清单；没有接入表情包库、库已关闭或还没有已建立索引的表情时为空。"""
+        return self._stickers.catalog() if self._stickers is not None else []
+
+    def split_stickers(self, reply: str) -> tuple[str, list[int]]:
+        """把模型回复拆成 (要发送的文字, 请求的表情编号)。
+
+        只有模型拿到了表情包清单时才解析表情请求：没有清单时模型不会知道「[表情: 编号]」这个写法，
+        这样的行按普通文字原样发送，行为与之前一致。
+        """
+        if self.sticker_catalog():
+            return parse_sticker_requests(reply)
+        return reply, []
 
     def _generate_reply(self, system_prompt: str, messages: list[dict], msg: NewMessage) -> str | None:
         """调用模型生成回答，失败时返回 None（原因已经记录，调用方只需记为 llm_failed）。
@@ -150,8 +185,12 @@ class AnswerService:
         同一时间只处理一条提问的附件：上一条提问的附件线程还没结束时（下载卡住，或已经超时放弃），
         这一条不再启动新的线程，直接只回答文字——否则卡住的下载会越积越多，每个都占着一个线程。
         """
-        image_msg, file_msg = _nearest_attachments(
+        image_msg, file_msg, sticker_msg = _nearest_attachments(
             msg, context, self._cfg.attachment_lookback_messages, self._cfg.attachment_max_age_minutes)
+        # 识别收到的表情包要操作微信窗口截图（实验性功能），开关关闭时不做；
+        # 同时有图片消息时只附带图片：图片能取到原图，比对着屏幕截图清楚
+        if not self._cfg.stickers_recognize_received or image_msg is not None:
+            sticker_msg = None
         outcome: dict[str, str] = {}
 
         def handle(kind: str, media: NewMessage, prepare: Callable[[NewMessage], str | None]) -> None:
@@ -169,10 +208,12 @@ class AnswerService:
         def work() -> None:
             if image_msg is not None:
                 handle("image", image_msg, self._image_data_url)
+            elif sticker_msg is not None:
+                handle("sticker", sticker_msg, self._sticker_data_url)
             if file_msg is not None:
                 handle("file", file_msg, self._file_text)
 
-        if image_msg is None and file_msg is None:
+        if image_msg is None and file_msg is None and sticker_msg is None:
             return None, ""
         if self._attachment_worker is not None and self._attachment_worker.is_alive():
             log.info("[qa] attachment_busy group_id=%s sort_seq=%s", msg.group_id, msg.sort_seq)
@@ -185,7 +226,8 @@ class AnswerService:
         if worker.is_alive():
             log.warning("[qa] attachment_timeout group_id=%s sort_seq=%s seconds=%s",
                         msg.group_id, msg.sort_seq, ATTACHMENT_TIMEOUT_SECONDS)
-        return outcome.get("image"), outcome.get("file", "")
+        # 表情包截图与图片消息二选一（有图片时不截图），都是随问题附带的图片
+        return outcome.get("image") or outcome.get("sticker"), outcome.get("file", "")
 
     def _download(self, kind: str, media: NewMessage, download: Callable[[NewMessage], str | None]) -> str | None:
         """下载一个附件并返回本地路径；接入层没有给出路径（如微信还没把它下载到本机）时记录并返回 None。"""
@@ -204,14 +246,33 @@ class AnswerService:
         path = self._download("image", media, self._adapter.download_image)
         if path is None:
             return None
+        return self._image_file_data_url("image", media, path)
+
+    def _sticker_data_url(self, media: NewMessage) -> str | None:
+        """把提问之前那条表情包消息的截图压缩后转成 data URL；截不到时返回 None。
+
+        表情包的内容加密存放、取不出文件，只能对屏幕上显示的那条消息截图（见接入层的 capture_sticker），
+        所以只有它仍是群里的最新消息时才截得到。
+        """
+        path = self._adapter.capture_sticker(media.group_id)
+        if path is None:
+            # 截不到的原因（表情已不是最新消息、窗口打不开等）接入层已经记录；这里记一条，
+            # 日志里能看出这次提问因此没有带上表情包
+            log.info("[qa] attachment_unavailable kind=sticker group_id=%s sort_seq=%s",
+                     media.group_id, media.sort_seq)
+            return None
+        return self._image_file_data_url("sticker", media, path)
+
+    def _image_file_data_url(self, kind: str, media: NewMessage, path: str) -> str | None:
+        """把一个本地图片文件压缩后转成 data URL；格式模型无法识别、文件超过大小上限时返回 None。"""
         if Path(path).suffix.lower() not in _IMAGE_SUFFIXES:
-            log.info("[qa] attachment_unsupported_format kind=image group_id=%s sort_seq=%s path=%s",
-                     media.group_id, media.sort_seq, path)
+            log.info("[qa] attachment_unsupported_format kind=%s group_id=%s sort_seq=%s path=%s",
+                     kind, media.group_id, media.sort_seq, path)
             return None
         data = encode_image(path)
         if data is None:
             log.info("[qa] attachment_image_too_large group_id=%s sort_seq=%s path=%s",
-                     media.group_id, media.sort_seq, path)
+                    media.group_id, media.sort_seq, path)
             return None
         return f"data:image/jpeg;base64,{base64.b64encode(data).decode()}"
 
@@ -249,35 +310,75 @@ class AnswerService:
         return strip_leading_mentions(reply)[: self._cfg.max_reply_chars] or None
 
     # ---- 统一的发送过程（问答、关键词回复、新成员欢迎共用）----
-    def send_reply(self, group_id: str, text: str) -> str:
-        """发送一条逻辑回复：等待随机间隔、复查免打扰、分段连续发送、计入限流。
+    def send_reply(self, group_id: str, text: str, sticker_ids: list[int] = ()) -> str:
+        """发送一条逻辑回复：等待随机间隔、复查免打扰、分段连续发送文字、再发送附带的表情包；整条回复只计入一次限流。
 
         返回 sent / quiet / send_failed，调用方据此决定如何记录结果：quiet 不是发送故障，
         而是等到发送时已进入免打扰时段，这一条并没有发出去。
-        第一段发送成功就计入一次限流，后续分段不再重复记录。
+        第一段文字（只发表情时是第一张发出去的表情）发送成功就计入一次限流，之后的分段与表情不再重复记录。
+        文字没发出去时不接着发表情。表情发不出去（编号不存在、文件缺失、发送失败）只记录日志，
+        不影响已经发出的文字，也不改变这条回复的结果。
         """
         self._sleep(self._limiter.wait_seconds())
         now = self._clock()
         if self._limiter.in_quiet_hours(now):
             log.info("[qa] skipped_quiet_before_send group_id=%s", group_id)
             return "quiet"
-        for index, segment in enumerate(split_text(text, SEGMENT_CHARS)):
-            try:
-                result = self._adapter.send_text(group_id, segment)
-            except Exception as exc:
-                # 发送本身抛出异常（如接入层操作微信窗口失败）也要留下 qa_log 记录：
-                # 主循环据此按 send_failed 推进游标，同一条消息不会被反复重发
-                log.exception("[qa] send_failed group_id=%s error=%s: %s",
-                              group_id, type(exc).__name__, exc)
+        counted = False
+        for segment in split_text(text, SEGMENT_CHARS):
+            if not self._send_segment(group_id, segment):
                 return "send_failed"
-            if not result.ok:
-                log.error("[qa] send_failed group_id=%s error=%s", group_id, result.error)
-                return "send_failed"
-            if index == 0:
+            if not counted:
                 # 第一段已经发到群里，这条回复就占了一次发送额度：后面的分段即使发送失败，
                 # 也不能当作「没发过」而不计数，否则紧接着的下一条回复会突破每分钟上限
                 self._limiter.record(group_id, now)
+                counted = True
+        # 上限按「实际发出去的张数」计算：发不出去的请求（编号不存在、文件缺失）不占名额，
+        # 否则模型多写了一个无效编号，后面本来能发的表情就发不出去
+        sent_stickers = 0
+        for sticker_id in sticker_ids:
+            if sent_stickers >= self._cfg.stickers_max_per_reply:
+                break
+            if self._send_sticker(group_id, sticker_id):
+                sent_stickers += 1
+                if not counted:
+                    # 只发表情、没有文字的回复同样占一次发送额度
+                    self._limiter.record(group_id, now)
+                    counted = True
         return "sent"
+
+    def _send_segment(self, group_id: str, segment: str) -> bool:
+        """发送一段文字，返回是否成功；失败的原因已经记录在日志里。"""
+        try:
+            result = self._adapter.send_text(group_id, segment)
+        except Exception as exc:
+            # 发送本身抛出异常（如接入层操作微信窗口失败）也要留下 qa_log 记录：
+            # 主循环据此按 send_failed 推进游标，同一条消息不会被反复重发
+            log.exception("[qa] send_failed group_id=%s error=%s: %s", group_id, type(exc).__name__, exc)
+            return False
+        if not result.ok:
+            log.error("[qa] send_failed group_id=%s error=%s", group_id, result.error)
+            return False
+        return True
+
+    def _send_sticker(self, group_id: str, sticker_id: int) -> bool:
+        """发送一个表情包，返回是否发出；编号不存在、图片文件缺失或发送失败都只记录日志。"""
+        path = self._stickers.path_of(sticker_id) if self._stickers is not None else None
+        if path is None:
+            log.warning("[qa] sticker_missing group_id=%s sticker_id=%s", group_id, sticker_id)
+            return False
+        try:
+            result = self._adapter.send_image(group_id, path)
+        except Exception as exc:
+            log.exception("[qa] sticker_send_failed group_id=%s sticker_id=%s path=%s error=%s: %s",
+                          group_id, sticker_id, path, type(exc).__name__, exc)
+            return False
+        if not result.ok:
+            log.error("[qa] sticker_send_failed group_id=%s sticker_id=%s path=%s error=%s",
+                      group_id, sticker_id, path, result.error)
+            return False
+        log.info("[qa] sticker_sent group_id=%s sticker_id=%s", group_id, sticker_id)
+        return True
 
     def check_rate_limit(self, group_id: str, now: float) -> tuple[bool, str]:
         """供关键词流程复用的限流检查（免打扰 + 每分钟/每小时上限）。"""

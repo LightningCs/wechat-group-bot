@@ -2,11 +2,12 @@ import logging
 from datetime import datetime
 from types import SimpleNamespace
 
-from tests.helpers import TEST_NOW, FakeLLM, msg, write_config
+from tests.helpers import TEST_NOW, FakeLLM, msg, png_bytes, write_config
 from wechat_group_bot.adapter.fake import FakeAdapter
 from wechat_group_bot.agent.chatter import ChatterService
 from wechat_group_bot.agent.evolve import Evolver
 from wechat_group_bot.agent.qa import AnswerService
+from wechat_group_bot.agent.stickers import StickerLibrary
 from wechat_group_bot.agent.welcome import WelcomeService
 from wechat_group_bot.core.ratelimit import RateLimiter
 from wechat_group_bot.runner import Runner
@@ -35,8 +36,11 @@ class RecordingEvolver(Evolver):
 
 
 def make_env(tmp_path, db, keywords=KEYWORD_RULES, adapter=None, with_welcome=False, with_chatter=False,
-             llm=None, **overrides):
-    cfg = write_config(tmp_path, keywords=keywords, **overrides)
+             llm=None, with_stickers=False, **overrides):
+    sections = {"keywords": keywords, **overrides}
+    if with_stickers:
+        sections["stickers"] = {"dir": str(tmp_path / "stickers")}
+    cfg = write_config(tmp_path, **sections)
     clock = [TEST_NOW]
     adapter = adapter or FakeAdapter()
     llm = llm or FakeLLM("回答")
@@ -49,10 +53,12 @@ def make_env(tmp_path, db, keywords=KEYWORD_RULES, adapter=None, with_welcome=Fa
     # 活跃服务自带独立的限流器（不与问答共用）；它使用同一个模型，所以主动发言、窗口内回复与问答按顺序消耗预设回复
     chatter = (ChatterService(db, adapter, llm, cfg, clock=lambda: clock[0], sleep=lambda s: None)
                if with_chatter else None)
+    # 表情包库只在命令行入口处组装：主循环靠它定期扫描表情包目录
+    stickers = StickerLibrary(db, llm, cfg) if with_stickers else None
     runner = Runner(cfg, db, adapter, qa, evolver, limiter, clock=lambda: clock[0], sleep=lambda s: None,
-                    welcome=welcome, chatter=chatter)
+                    welcome=welcome, chatter=chatter, stickers=stickers)
     return SimpleNamespace(cfg=cfg, clock=clock, adapter=adapter, llm=llm, qa=qa, welcome=welcome,
-                           chatter=chatter,
+                           chatter=chatter, stickers=stickers,
                            evolver=evolver, runner=runner, db=db)
 
 
@@ -631,3 +637,46 @@ def test_scene_samples_are_queried_only_when_the_chatter_interval_has_elapsed(tm
     env.clock[0] = datetime(2026, 12, 21, 23, 30).timestamp()
     env.runner.tick()
     assert len(queries) == 1
+
+
+# ---- 表情包 ----
+
+def test_runner_scans_the_sticker_directory(tmp_path, db):
+    # 主循环每一轮都去检查表情包目录：启动后的第一轮就会扫描并建立索引，之后按扫描间隔进行
+    env = make_env(tmp_path, db, with_stickers=True,
+                   llm=FakeLLM('{"description": "一只猫", "tags": ["猫"]}'))
+    sticker_dir = tmp_path / "stickers"
+    sticker_dir.mkdir()
+    (sticker_dir / "a.png").write_bytes(png_bytes())
+    env.runner.startup()
+    assert env.runner.tick() == 0
+    assert [(r["file_name"], r["description"]) for r in db.list_stickers()] == [("a.png", "一只猫")]
+    assert len(env.llm.calls) == 1
+    # 间隔内放进来的新文件要等下一个扫描间隔
+    (sticker_dir / "b.png").write_bytes(png_bytes())
+    env.clock[0] += 60
+    env.runner.tick()
+    assert len(env.llm.calls) == 1 and [r["file_name"] for r in db.list_stickers()] == ["a.png"]
+    env.llm.replies.append('{"description": "两只猫", "tags": ["猫"]}')
+    env.clock[0] += 10 * 60
+    env.runner.tick()
+    assert [r["file_name"] for r in db.list_stickers()] == ["a.png", "b.png"]
+
+
+def test_sticker_scan_errors_do_not_stop_the_main_loop(tmp_path, db, caplog):
+    # 扫描表情包目录出错（如数据库故障）不能影响消息处理：记录完整堆栈后，下一轮照常运行
+    env = make_env(tmp_path, db, with_stickers=True, llm=FakeLLM("回答", "回答"))
+    env.runner.startup()
+    env.adapter.add(msg("@小助手 你好", seq=1))
+
+    def broken_scan(now):
+        raise RuntimeError("数据库只读")
+
+    env.stickers.scan = broken_scan
+    with caplog.at_level(logging.ERROR, logger="wechat_group_bot.runner"):
+        assert env.runner.tick() == 1
+    assert "[runner] sticker_scan_failed" in caplog.text and "数据库只读" in caplog.text
+    assert env.adapter.sent == [("1@chatroom", "回答")]
+    env.adapter.add(msg("@小助手 再问", seq=2))
+    env.clock[0] += 61
+    assert env.runner.tick() == 1 and len(env.adapter.sent) == 2

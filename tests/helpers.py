@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import yaml
 
+from wechat_group_bot.adapter.fake import FakeAdapter
 from wechat_group_bot.config import load_config
 from wechat_group_bot.models import NewMessage
 
@@ -76,3 +77,40 @@ def install_fake_gateway(monkeypatch) -> list[dict]:
 
     monkeypatch.setattr(openai, "OpenAI", Gateway)
     return calls
+
+
+class OrderedAdapter(FakeAdapter):
+    """把文字与图片的发送按先后顺序记在同一个列表 events 里，用来断言「先发文字、再发表情」。
+
+    sent、sent_images 仍然各自记录，其余行为与 FakeAdapter 相同。
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.events: list[tuple[str, str]] = []
+
+    def send_text(self, group_id, text):
+        self.events.append(("text", text))
+        return super().send_text(group_id, text)
+
+    def send_image(self, group_id, path):
+        self.events.append(("image", path))
+        return super().send_image(group_id, path)
+
+
+def index_stickers(tmp_path, db, *names: str) -> dict[int, str]:
+    """在临时目录下的 stickers/ 里生成几张图片并直接登记到表情包索引（不经过看图模型），返回 {编号: 文件路径}。
+
+    登记顺序与文件名的传入顺序一致，所以编号从 1 开始依次递增。
+    """
+    from PIL import Image
+
+    directory = tmp_path / "stickers"
+    directory.mkdir(exist_ok=True)
+    paths = {}
+    for i, name in enumerate(names, start=1):
+        path = directory / name
+        Image.new("RGB", (8, 6), (i * 40, 0, 0)).save(path)
+        sticker_id = db.add_sticker(name, f"表情{i}", [f"标签{i}"], 8, 6, int(name.endswith(".gif")), TEST_NOW)
+        paths[sticker_id] = str(path)
+    return paths

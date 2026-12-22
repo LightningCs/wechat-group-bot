@@ -109,13 +109,14 @@ class StickerLibrary:
                  for item in catalog]
         return "\n".join([_CATALOG_HEADER.format(self._cfg.stickers_max_per_reply), *lines])
 
-    def add(self, sources: list[str], now: float) -> list[str]:
-        """把图片文件复制进表情包库目录并立即建立索引，返回复制进来的文件名（按传入顺序）。
+    def add(self, sources: list[str], now: float) -> tuple[list[str], int]:
+        """把图片文件复制进表情包库目录并立即建立索引，返回 (复制进来的文件名（按传入顺序）, 本次建立索引的文件数)。
 
         这是管理命令（stickers add）用的：不看扫描间隔，也不受 stickers.enabled 影响——
         用户可能先把表情整理进库、之后再打开开关。
         只复制受支持的图片格式；目录里已经有同名文件时不覆盖（同名文件可能已被索引并在使用，
         覆盖会让已有的描述与图片对不上）；源文件不存在或复制失败时跳过，并记录日志。
+        建立索引的是整个目录（包括之前描述失败、等待重试的文件），所以建立索引的文件数可能多于复制的个数。
         """
         self._dir.mkdir(parents=True, exist_ok=True)
         copied: list[str] = []
@@ -134,8 +135,7 @@ class StickerLibrary:
                 log.error("[stickers] add_copy_failed file=%s error=%s: %s", source.name, type(exc).__name__, exc)
                 continue
             copied.append(source.name)
-        self._scan(now, force=True)
-        return copied
+        return copied, self._scan(now, force=True)
 
     # ---- 内部 ----
     def _scan(self, now: float, force: bool) -> int:

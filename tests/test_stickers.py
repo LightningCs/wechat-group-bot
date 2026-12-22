@@ -235,8 +235,10 @@ def test_add_copies_supported_images_into_the_library(tmp_path, db):
     _put(tmp_path, "already.png")
     llm = FakeLLM(_describe_reply("表情一"), _describe_reply("表情二"))
     library = _library(tmp_path, db, llm)
-    assert sorted(library.add([str(source_dir / n) for n in ("new.png", "notes.txt", "already.png", "missing.png")],
-                              TEST_NOW)) == ["new.png"]
+    # 复制进来的只有 new.png；建立索引的是整个目录，所以库里原有的 already.png 也一并得到了描述
+    copied, indexed = library.add(
+        [str(source_dir / n) for n in ("new.png", "notes.txt", "already.png", "missing.png")], TEST_NOW)
+    assert (copied, indexed) == (["new.png"], 2)
     assert (tmp_path / "stickers" / "new.png").exists()
     assert (tmp_path / "stickers" / "notes.txt").exists() is False
     # 库里原有的同名文件没有被覆盖
@@ -250,5 +252,5 @@ def test_add_creates_the_library_directory(tmp_path, db):
     source.parent.mkdir()
     source.write_bytes(_gif_bytes())
     library = _library(tmp_path, db, FakeLLM(_describe_reply()))
-    assert library.add([str(source)], TEST_NOW) == ["smile.gif"]
+    assert library.add([str(source)], TEST_NOW) == (["smile.gif"], 1)
     assert [r["file_name"] for r in db.list_stickers()] == ["smile.gif"]

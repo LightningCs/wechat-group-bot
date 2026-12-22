@@ -1,5 +1,5 @@
 """文本处理小工具。"""
-from wechat_group_bot.utils.text import strip_leading_mentions
+from wechat_group_bot.utils.text import parse_sticker_requests, strip_leading_mentions
 
 
 def test_strip_leading_mentions():
@@ -22,3 +22,20 @@ def test_strip_leading_mentions_leaves_other_text_alone():
     assert strip_leading_mentions("@ 是 at 符号") == "@ 是 at 符号"
     # 不在开头的 @ 不处理
     assert strip_leading_mentions("请联系 @甲") == "请联系 @甲"
+
+
+def test_parse_sticker_requests_removes_marker_lines_and_collects_ids():
+    # 单独成行的 [表情: 编号] 是发送表情包的请求：从文字里去掉，编号按出现顺序返回（重复的只保留一个）。
+    # 中文冒号、冒号与括号内外多余的空格都认可
+    assert parse_sticker_requests("今天也要加油\n[表情: 3]\n[表情：12]\n[ 表情 : 3 ]") == ("今天也要加油", [3, 12])
+    # 模型偶尔会写成全角括号，同样认可
+    assert parse_sticker_requests("［表情：7］") == ("", [7])
+
+
+def test_parse_sticker_requests_only_matches_whole_lines():
+    # 夹在一行中间的不算表情请求（是正文的一部分），照原样保留
+    text = "这句话里提到 [表情: 3] 只是举例\n第二行"
+    assert parse_sticker_requests(text) == (text, [])
+    assert parse_sticker_requests("没有表情请求的普通回复") == ("没有表情请求的普通回复", [])
+    # 表情请求在中间时，前后两行都保留；首尾多出来的空行去掉
+    assert parse_sticker_requests("[表情: 1]\n\n好的\n\n[表情: 2]\n") == ("好的", [1, 2])

@@ -11,6 +11,7 @@ from pathlib import Path
 from wechat_group_bot.agent.evolve import Evolver
 from wechat_group_bot.agent.llm_client import LLMClient
 from wechat_group_bot.agent.qa import AnswerService
+from wechat_group_bot.agent.welcome import WelcomeService
 from wechat_group_bot.adapter.wechatauto_replica import (
     WechatautoReplicaAdapter,
     list_detected_accounts,
@@ -78,9 +79,11 @@ def cmd_run(args) -> int:
     limiter = RateLimiter(cfg)
     qa = AnswerService(db, adapter, llm, cfg, limiter)
     evolver = Evolver(db, llm, cfg)
+    welcome = WelcomeService(db, adapter, llm, cfg, limiter)
     try:
-        # 限流器与 AnswerService 共用同一个实例：启动时恢复的限流计数才会作用到实际发送上
-        Runner(cfg, db, adapter, qa, evolver, limiter).run_forever()
+        # 限流器与 AnswerService、WelcomeService 共用同一个实例：启动时恢复的限流计数才会作用到实际发送上，
+        # 欢迎语也才会和问答共用每分钟、每小时的发送额度
+        Runner(cfg, db, adapter, qa, evolver, limiter, welcome=welcome).run_forever()
     except KeyboardInterrupt:
         log.info("[cli] stopped")
     finally:

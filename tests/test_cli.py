@@ -1,10 +1,12 @@
 import logging
 from logging.handlers import RotatingFileHandler
+from types import SimpleNamespace
 
 import yaml
 
 from tests.helpers import BASE_CONFIG, install_fake_gateway
 from wechat_group_bot import cli
+from wechat_group_bot.agent.welcome import WelcomeService
 from wechat_group_bot.cli import main, setup_logging
 from wechat_group_bot.config import load_config
 from wechat_group_bot.storage.db import Database
@@ -123,3 +125,26 @@ def test_attachment_settings_reach_adapter_and_llm(tmp_path, monkeypatch):
     cli._llm_for(cfg).chat("人设", [{"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}])
     assert [call["model"] for call in calls] == ["v1"]
+
+
+def test_run_passes_a_welcome_service_to_the_runner(tmp_path, monkeypatch):
+    # 欢迎服务只在命令行入口处组装：漏传不会报错，但新成员入群后永远收不到欢迎语。
+    # 微信接入层用不依赖外部环境的替身，主循环一启动就停止
+    created = {}
+
+    class RecordingRunner:
+        def __init__(self, *args, **kwargs):
+            created.update(args=args, kwargs=kwargs)
+
+        def run_forever(self):
+            raise KeyboardInterrupt  # 相当于启动后立刻按下 Ctrl+C
+
+    monkeypatch.setattr(cli, "setup_logging", lambda log_path: None)
+    monkeypatch.setattr(cli, "_adapter_for", lambda cfg: SimpleNamespace(check=lambda: (True, "ok")))
+    monkeypatch.setattr(cli, "_open_db", lambda cfg: Database(str(tmp_path / "bot.db")))
+    monkeypatch.setattr(cli, "Runner", RecordingRunner)
+    assert main(["run", "--config", str(_config_path(tmp_path))]) == 0
+    welcome = created["kwargs"].get("welcome")
+    assert isinstance(welcome, WelcomeService)
+    # 欢迎语与问答共用限流：欢迎服务拿到的限流器，必须就是传给主循环（第 6 个位置参数）、问答服务在用的那一个
+    assert welcome._limiter is created["args"][5]

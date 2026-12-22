@@ -128,6 +128,24 @@ def test_quiet_hours_rechecked_right_before_send(tmp_path, db):
     assert adapter.sent == []
 
 
+def test_send_reply_reports_why_nothing_was_sent(tmp_path, db):
+    # 关键词、欢迎等流程都通过 send_reply 走统一的发送过程。调用方要能分清「没有发出」的原因：
+    # 发送前复查到免打扰时段（quiet）与发送失败（send_failed）在 qa_log 里记为不同的状态
+    cfg = write_config(tmp_path, limit={"min_interval_seconds": [0, 0]})
+    clock = [TEST_NOW]
+    adapter = FakeAdapter()
+    service = AnswerService(db, adapter, FakeLLM(), cfg, RateLimiter(cfg, randrange=lambda lo, hi: 0),
+                            clock=lambda: clock[0], sleep=lambda s: None)
+    assert service.send_reply("1@chatroom", "你好") == "sent"
+    adapter.send_should_fail = True
+    assert service.send_reply("1@chatroom", "你好") == "send_failed"
+    adapter.send_should_fail = False
+    clock[0] = _local_ts(23, 30)
+    assert service.send_reply("1@chatroom", "你好") == "quiet"
+    # 免打扰时段内连发送都不尝试：前两次是成功和失败各一次尝试
+    assert adapter.sent == [("1@chatroom", "你好"), ("1@chatroom", "你好")]
+
+
 def test_keyword_llm_reply_uses_persona(env):
     rule = KeywordRule(id="r1", match_type="contains", pattern="故障", groups=("all",),
                        reply_type="llm", reply_instruction="安抚大家并说明正在处理")

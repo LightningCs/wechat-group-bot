@@ -37,6 +37,30 @@ def test_recent_send_times_unions_qa_and_keyword_replies(db):
     assert db.recent_send_times(60) == [("1@chatroom", 100.0), ("2@chatroom", 104.0)]
 
 
+def test_last_welcome_time_only_counts_sent_welcomes_per_group(db):
+    # 欢迎冷却只统计真正发出去的欢迎语（welcome_sent）：被冷却或限流跳过、发送失败的记录都不开启冷却，
+    # 否则一次失败会让这个群在冷却期内来的新成员都得不到欢迎
+    assert db.last_welcome_time("1@chatroom") is None
+    db.add_qa("1@chatroom", "", "新成员加入", "", 0, "welcome_failed", now=100)
+    db.add_qa("1@chatroom", "", "新成员加入", "", 0, "welcome_skipped_cooldown", now=101)
+    assert db.last_welcome_time("1@chatroom") is None
+    db.add_qa("1@chatroom", "", "新成员加入", "欢迎", 0, "welcome_sent", now=102)
+    db.add_qa("1@chatroom", "", "新成员加入", "欢迎", 0, "welcome_sent", now=103)
+    db.add_qa("2@chatroom", "", "新成员加入", "欢迎", 0, "welcome_sent", now=50)
+    # 冷却按群计算，取这个群最近一次发出欢迎语的时间
+    assert db.last_welcome_time("1@chatroom") == 103.0
+    assert db.last_welcome_time("2@chatroom") == 50.0
+    assert db.last_welcome_time("3@chatroom") is None
+
+
+def test_recent_send_times_counts_sent_welcomes(db):
+    # 欢迎语与问答共用限流：重启后恢复限流计数时，发出去的欢迎语同样占发送额度；没发出去的和窗口之外的不算
+    db.add_qa("1@chatroom", "", "新成员加入", "欢迎", 0, "welcome_sent", now=100)
+    db.add_qa("1@chatroom", "", "新成员加入", "", 0, "welcome_failed", now=101)
+    db.add_qa("2@chatroom", "", "新成员加入", "欢迎", 0, "welcome_sent", now=40)
+    assert db.recent_send_times(60) == [("1@chatroom", 100.0)]
+
+
 def test_style_versions_and_rollback(db):
     assert db.active_style_version() == 0
     assert db.get_style(0) is None

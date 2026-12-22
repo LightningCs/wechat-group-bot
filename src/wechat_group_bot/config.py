@@ -18,6 +18,8 @@ GROUP_ID_RE = re.compile(r"^\d+@chatroom$")
 DEFAULT_LLM_BASE_URL = "http://127.0.0.1:3425/v1"
 DEFAULT_EVOLVE_CRON = "0 * * * *"
 DEFAULT_MEDIA_DIR = "data/media"
+DEFAULT_WELCOME_COOLDOWN_MINUTES = 10
+DEFAULT_WELCOME_INSTRUCTION = "简短友好，一两句话，介绍自己能帮忙做什么"
 
 
 class ConfigError(ValueError):
@@ -59,6 +61,9 @@ class Config:
     attachment_lookback_messages: int
     attachment_max_age_minutes: int
     attachment_max_chars: int
+    welcome_enabled: bool
+    welcome_cooldown_minutes: int
+    welcome_instruction: str
     groups: tuple[str, ...]
     keywords: tuple[KeywordRule, ...]
     llm_base_url: str
@@ -170,6 +175,26 @@ def _load_nicknames_by_group(raw: Any) -> dict[str, str]:
     return nicknames
 
 
+def _load_welcome(raw: Any) -> tuple[bool, int, str]:
+    """welcome 段：开关、同一群两次欢迎之间的冷却分钟数、对欢迎语的额外要求。"""
+    enabled = _get_opt(raw, ("welcome", "enabled"), True)
+    if not isinstance(enabled, bool):
+        # 开关只认布尔值：带引号的 "false" 若按真值处理会被当成「开启」，
+        # 用户以为关掉了欢迎，机器人却照常发言
+        raise ConfigError(f"welcome.enabled: 应为 true 或 false，实际为 {enabled!r}")
+    instruction = _get_opt(raw, ("welcome", "instruction"), DEFAULT_WELCOME_INSTRUCTION)
+    if not isinstance(instruction, str):
+        raise ConfigError(f"welcome.instruction: 应为字符串，实际为 {instruction!r}")
+    instruction = instruction.strip()
+    if not instruction:
+        # 欢迎要求决定欢迎语的长度与内容：留空时模型只被告知「欢迎新成员」，可能写出长篇大论
+        raise ConfigError("welcome.instruction: 不能为空")
+    cooldown = _parse_non_negative_int(
+        _get_opt(raw, ("welcome", "cooldown_minutes"), DEFAULT_WELCOME_COOLDOWN_MINUTES),
+        "welcome.cooldown_minutes")
+    return enabled, cooldown, instruction
+
+
 def _parse_quiet_hours(text: str) -> tuple[int, int]:
     m = re.match(r"^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$", str(text))
     if not m:
@@ -254,6 +279,7 @@ def load_config(path: str | Path) -> Config:
     if not media_dir:
         # 下载目录留空时，库会把附件写进它自带的默认目录（用户文档目录），与 storage.path 不在一处，出了问题难以排查
         raise ConfigError("storage.media_dir: 不能为空")
+    welcome_enabled, welcome_cooldown, welcome_instruction = _load_welcome(raw)
     return Config(
         nickname=nickname,
         account=account,
@@ -292,6 +318,9 @@ def load_config(path: str | Path) -> Config:
         poll_batch_size=int(_get_opt(raw, ("poll", "batch_size"), 30)),
         storage_path=str(_get_opt(raw, ("storage", "path"), "data/bot.db")),
         media_dir=media_dir,
+        welcome_enabled=welcome_enabled,
+        welcome_cooldown_minutes=welcome_cooldown,
+        welcome_instruction=welcome_instruction,
         chat_sample_retention_days=int(_get_opt(raw, ("storage", "chat_sample_retention_days"), 30)),
         keyword_hit_retention_days=int(_get_opt(raw, ("storage", "keyword_hit_retention_days"), 30)),
         qa_retention_days=_parse_non_negative_int(

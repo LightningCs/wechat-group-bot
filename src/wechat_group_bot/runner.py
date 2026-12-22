@@ -12,6 +12,7 @@ from typing import Callable
 from wechat_group_bot.adapter.base import WeChatAdapter
 from wechat_group_bot.agent.evolve import Evolver
 from wechat_group_bot.agent.qa import AnswerService
+from wechat_group_bot.agent.welcome import WelcomeService
 from wechat_group_bot.config import Config, KeywordRule
 from wechat_group_bot.core.dispatcher import route
 from wechat_group_bot.core.keyword import in_cooldown
@@ -26,7 +27,8 @@ log = logging.getLogger("wechat_group_bot.runner")
 class Runner:
     def __init__(self, cfg: Config, db: Database, adapter: WeChatAdapter, qa: AnswerService,
                  evolver: Evolver, limiter: RateLimiter, clock: Callable[[], float] = time.time,
-                 sleep: Callable[[float], None] = time.sleep):
+                 sleep: Callable[[float], None] = time.sleep,
+                 welcome: WelcomeService | None = None):
         self._cfg = cfg
         self._db = db
         self._adapter = adapter
@@ -35,6 +37,7 @@ class Runner:
         self._limiter = limiter
         self._clock = clock
         self._sleep = sleep
+        self._welcome = welcome
 
     def startup(self) -> None:
         """启动时恢复重启前的限流计数，并以每个群当前最新的消息为起点，不处理历史消息。"""
@@ -97,6 +100,10 @@ class Runner:
             self._qa.answer(message, decision.question, self._context_for(message), now)
         elif decision.kind == "keyword":
             self._handle_keyword(message, decision.rule, now)
+        elif decision.kind == "welcome":
+            # 没有接入欢迎服务（welcome 为 None）时，入群通知和其他系统消息一样只推进游标
+            if self._welcome is not None:
+                self._welcome.welcome(message, now)
         elif decision.kind == "sample":
             self._db.add_chat_sample(message.group_id, self._alias(message.sender_id),
                                      message.text, message.msg_time, now)
@@ -130,7 +137,7 @@ class Runner:
             text = self._qa.generate_keyword_reply(message, rule, now)
             if text is None:
                 return  # 生成失败：不标记为已回复，也不计入冷却
-        if self._qa.send_reply(message.group_id, text):
+        if self._qa.send_reply(message.group_id, text) == "sent":
             self._db.mark_keyword_replied(hit_id, self._clock())
             log.info("[runner] keyword_replied group_id=%s rule_id=%s", message.group_id, rule.id)
 

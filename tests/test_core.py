@@ -1,6 +1,6 @@
 from tests.helpers import msg, write_config
 from wechat_group_bot.config import KeywordRule
-from wechat_group_bot.core.dispatcher import route
+from wechat_group_bot.core.dispatcher import Route, route
 from wechat_group_bot.core.keyword import in_cooldown, match_rule
 from wechat_group_bot.core.trigger import extract_question, is_stale
 
@@ -86,3 +86,20 @@ def test_in_cooldown_counts_replied_hits_per_group(db):
     assert in_cooldown(db, "1@chatroom", rule, now=700)
     assert not in_cooldown(db, "1@chatroom", rule, now=721)
     assert not in_cooldown(db, "2@chatroom", rule, now=200)
+
+
+JOIN_NOTICE = '"甲"邀请"乙"加入了群聊'
+
+
+def test_route_welcome_for_join_notices(tmp_path):
+    # 入群通知（被邀请加入、扫码加入）是系统消息，正文里带有「加入了群聊」；
+    # 微信也可能把这句文案包在 XML 里，所以按「包含」判断，不要求整条消息就是这句话
+    cfg = write_config(tmp_path, keywords=RULES)
+    assert route(msg(JOIN_NOTICE, is_system=True), cfg) == Route("welcome")
+    assert route(msg(f"<sysmsg><template>{JOIN_NOTICE}</template></sysmsg>", is_system=True), cfg) == Route("welcome")
+    # 其他系统消息（如撤回、拍一拍）照常忽略
+    assert route(msg("甲撤回了一条消息", is_system=True), cfg).kind == "ignore"
+    # 自己发的消息里出现这几个字不算入群通知
+    assert route(msg(JOIN_NOTICE, is_self=True), cfg).kind == "ignore"
+    # 群友在普通消息里引用这句话（如转发通知原文）也不是入群通知
+    assert route(msg(JOIN_NOTICE), cfg).kind == "sample"

@@ -226,3 +226,55 @@ def test_empty_media_dir_is_rejected(tmp_path, value):
     data["storage"] = {"media_dir": value}
     with pytest.raises(ConfigError, match="storage.media_dir"):
         load_config(_write(tmp_path, data))
+
+
+# ---- 新成员欢迎 ----
+
+def test_welcome_settings_have_defaults_and_can_be_overridden(tmp_path):
+    cfg = load_config(_write(tmp_path, _base()))
+    assert cfg.welcome_enabled is True
+    assert cfg.welcome_cooldown_minutes == 10
+    assert cfg.welcome_instruction == "简短友好，一两句话，介绍自己能帮忙做什么"
+    data = _base()
+    data["welcome"] = {"enabled": False, "cooldown_minutes": 0, "instruction": " 复述群规 "}
+    cfg = load_config(_write(tmp_path, data))
+    # 冷却时长为 0 表示不设冷却：每个群来人都欢迎（仍受限流约束）
+    assert (cfg.welcome_enabled, cfg.welcome_cooldown_minutes, cfg.welcome_instruction) == (False, 0, "复述群规")
+
+
+def test_empty_welcome_values_fall_back_to_defaults(tmp_path):
+    # 与其他配置项一致：YAML 里留空（null）的项等同于没写，不能把 None 带进运行时
+    data = _base()
+    data["welcome"] = {"enabled": None, "cooldown_minutes": None, "instruction": None}
+    cfg = load_config(_write(tmp_path, data))
+    assert cfg.welcome_enabled is True
+    assert cfg.welcome_cooldown_minutes == 10
+    assert cfg.welcome_instruction == "简短友好，一两句话，介绍自己能帮忙做什么"
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, "abc", True])
+def test_invalid_welcome_cooldown_is_rejected(tmp_path, value):
+    # 冷却时长是分钟数：负数没有意义，带小数的值若放行会被 int() 悄悄截断
+    data = _base()
+    data["welcome"] = {"cooldown_minutes": value}
+    with pytest.raises(ConfigError, match="welcome.cooldown_minutes"):
+        load_config(_write(tmp_path, data))
+
+
+@pytest.mark.parametrize("value", ["false", "true", 1, 0, "yes"])
+def test_welcome_enabled_must_be_a_boolean(tmp_path, value):
+    # 开关只认真正的布尔值。写成带引号的 "false" 时若按真值处理，会被当成「开启」，
+    # 用户以为关掉了欢迎，机器人却照常发言
+    data = _base()
+    data["welcome"] = {"enabled": value}
+    with pytest.raises(ConfigError, match="welcome.enabled"):
+        load_config(_write(tmp_path, data))
+
+
+@pytest.mark.parametrize("value", ["", "  ", 123, ["一两句话"]])
+def test_empty_or_non_text_welcome_instruction_is_rejected(tmp_path, value):
+    # 欢迎要求决定欢迎语的长度和内容；留空时模型只被告知「欢迎新成员」，可能写出长篇大论
+    data = _base()
+    data["welcome"] = {"instruction": value}
+    with pytest.raises(ConfigError, match="welcome.instruction"):
+        load_config(_write(tmp_path, data))

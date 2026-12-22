@@ -5,6 +5,7 @@ from tests.helpers import TEST_NOW, FakeLLM, msg, write_config
 from wechat_group_bot.adapter.fake import FakeAdapter
 from wechat_group_bot.agent.evolve import Evolver
 from wechat_group_bot.agent.qa import AnswerService
+from wechat_group_bot.agent.welcome import WelcomeService
 from wechat_group_bot.core.ratelimit import RateLimiter
 from wechat_group_bot.runner import Runner
 
@@ -31,7 +32,7 @@ class RecordingEvolver(Evolver):
         return super().run(now)
 
 
-def make_env(tmp_path, db, keywords=KEYWORD_RULES, adapter=None, **overrides):
+def make_env(tmp_path, db, keywords=KEYWORD_RULES, adapter=None, with_welcome=False, **overrides):
     cfg = write_config(tmp_path, keywords=keywords, **overrides)
     clock = [TEST_NOW]
     adapter = adapter or FakeAdapter()
@@ -39,9 +40,12 @@ def make_env(tmp_path, db, keywords=KEYWORD_RULES, adapter=None, **overrides):
     limiter = RateLimiter(cfg, randrange=lambda lo, hi: 0)
     qa = AnswerService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None)
     evolver = RecordingEvolver(db, llm, cfg)
-    runner = Runner(cfg, db, adapter, qa, evolver, limiter,
-                    clock=lambda: clock[0], sleep=lambda s: None)
-    return SimpleNamespace(cfg=cfg, clock=clock, adapter=adapter, llm=llm, qa=qa,
+    # 欢迎服务与问答服务共用同一个限流器：欢迎语和回答的发送额度才会计在一起
+    welcome = (WelcomeService(db, adapter, llm, cfg, limiter, clock=lambda: clock[0], sleep=lambda s: None)
+               if with_welcome else None)
+    runner = Runner(cfg, db, adapter, qa, evolver, limiter, clock=lambda: clock[0], sleep=lambda s: None,
+                    welcome=welcome)
+    return SimpleNamespace(cfg=cfg, clock=clock, adapter=adapter, llm=llm, qa=qa, welcome=welcome,
                            evolver=evolver, runner=runner, db=db)
 
 
@@ -105,6 +109,23 @@ def test_keyword_replies_obey_rate_limit(tmp_path, db):
     env.adapter.add(msg("故障", seq=1), msg("紧急", seq=2))
     assert env.runner.tick() == 2
     assert env.adapter.sent == [("1@chatroom", "A")]
+
+
+def test_keyword_hit_is_marked_replied_only_when_the_reply_was_sent(tmp_path, db):
+    # 只有真正发进群里的回复才算「已回复」并开启冷却：发送失败的回复不标记，
+    # 否则一次没发出去的回复会让这条规则在冷却期内对之后的命中全部沉默
+    env = make_env(tmp_path, db)
+    env.runner.startup()
+    env.adapter.send_should_fail = True
+    env.adapter.add(msg("服务器故障", seq=1))
+    env.runner.tick()
+    assert db.last_keyword_reply_time("1@chatroom", "r1") is None
+    assert db._conn.execute("SELECT COUNT(*) FROM keyword_hit WHERE replied = 1").fetchone()[0] == 0
+    env.adapter.send_should_fail = False
+    env.adapter.add(msg("服务器故障", seq=2))
+    env.runner.tick()
+    assert db.last_keyword_reply_time("1@chatroom", "r1") == TEST_NOW
+    assert env.adapter.sent == [("1@chatroom", "正在处理")] * 2
 
 
 def test_stale_keyword_hit_is_skipped(tmp_path, db, caplog):
@@ -207,3 +228,47 @@ def test_failing_group_does_not_block_other_groups(tmp_path, db, caplog):
     assert env.adapter.sent == [("2@chatroom", "回答")]
     assert "[runner] poll_failed group_id=1@chatroom" in caplog.text
     assert evolve_checks == [env.clock[0]]
+
+
+# ---- 新成员欢迎 ----
+
+def _join_notice(seq, group="1@chatroom"):
+    """一条入群通知：系统消息，没有发送者，正文里带有「加入了群聊」。"""
+    return msg('"甲"邀请"乙"加入了群聊', seq=seq, group=group, is_system=True, sender="", name="")
+
+
+def test_join_notice_is_welcomed_when_welcome_service_is_wired(tmp_path, db):
+    env = make_env(tmp_path, db, with_welcome=True)
+    env.runner.startup()
+    env.adapter.add(msg("大家好", seq=1), _join_notice(seq=2))
+    assert env.runner.tick() == 2
+    assert env.adapter.sent == [("1@chatroom", "回答")]
+    assert db.get_cursor("1@chatroom") == 2
+    # 入群通知只触发欢迎：既不写群聊样本，欢迎记录也不算已回答的问答
+    assert db.count_chat_samples_since(0) == 1
+    assert db.count_answered_qa_since(0) == 0
+    assert [row[0] for row in db._conn.execute("SELECT status FROM qa_log")] == ["welcome_sent"]
+
+
+def test_join_notice_is_ignored_without_welcome_service(tmp_path, db):
+    # 没有接入欢迎服务（构造参数取默认值 None）时，入群通知和其他系统消息一样只推进游标
+    env = make_env(tmp_path, db)
+    env.runner.startup()
+    env.adapter.add(_join_notice(seq=1))
+    assert env.runner.tick() == 1
+    assert db.get_cursor("1@chatroom") == 1
+    assert env.adapter.sent == [] and env.llm.calls == []
+    assert db.count_chat_samples_since(0) == 0
+    assert db._conn.execute("SELECT COUNT(*) FROM qa_log").fetchone()[0] == 0
+
+
+def test_welcome_and_answers_share_the_rate_limit(tmp_path, db):
+    # 欢迎语与问答共用限流：一条回答发出去后的一分钟内，入群通知也发不出欢迎语（也不为此调用模型）
+    env = make_env(tmp_path, db, with_welcome=True)
+    env.runner.startup()
+    env.adapter.add(msg("@小助手 你好", seq=1), _join_notice(seq=2))
+    assert env.runner.tick() == 2
+    assert env.adapter.sent == [("1@chatroom", "回答")]
+    assert len(env.llm.calls) == 1
+    assert [row[0] for row in db._conn.execute("SELECT status FROM qa_log")] == [
+        "answered", "welcome_skipped_rate_limit"]

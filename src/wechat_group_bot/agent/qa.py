@@ -79,7 +79,7 @@ class AnswerService:
             return self._record(msg, question, "", 0, status)
 
         version = self._db.active_style_version()
-        system_prompt = render_system_prompt(self._cfg.system_prompt_base, self._active_profile(version))
+        system_prompt = render_system_prompt(self._cfg.system_prompt_base, self.active_profile(version))
         messages = build_context_messages(context, self._cfg.anonymize_context)
         # 明确标出本次要回答的提问，避免模型把上下文里其他人的发言也当作问题逐条回应
         messages.append({"role": "user", "content": self._question_content(msg, question, context)})
@@ -94,7 +94,7 @@ class AnswerService:
 
         reply = reply[: self._cfg.max_reply_chars]
         text = f"@{msg.sender_name} {reply}" if self._cfg.mention_asker and msg.sender_name else reply
-        send_status = self._send(msg.group_id, text)
+        send_status = self.send_reply(msg.group_id, text)
         if send_status != "sent":
             status = SKIPPED_QUIET if send_status == "quiet" else SEND_FAILED
             return self._record(msg, question, reply, version, status)
@@ -187,7 +187,7 @@ class AnswerService:
                   "只输出要发送到群里的回复内容。")
         try:
             reply = self._llm.chat(
-                render_system_prompt(self._cfg.system_prompt_base, self._active_profile(version)),
+                render_system_prompt(self._cfg.system_prompt_base, self.active_profile(version)),
                 [{"role": "user", "content": prompt}],
             )
         except Exception as exc:
@@ -195,18 +195,13 @@ class AnswerService:
             return None
         return reply[: self._cfg.max_reply_chars] or None
 
-    def send_reply(self, group_id: str, text: str) -> bool:
-        return self._send(group_id, text) == "sent"
-
-    def check_rate_limit(self, group_id: str, now: float) -> tuple[bool, str]:
-        """供关键词流程复用的限流检查（免打扰 + 每分钟/每小时上限）。"""
-        return self._limiter.check(group_id, now)
-
-    # ---- 内部 ----
-    def _send(self, group_id: str, text: str) -> str:
+    # ---- 统一的发送过程（问答、关键词回复、新成员欢迎共用）----
+    def send_reply(self, group_id: str, text: str) -> str:
         """发送一条逻辑回复：等待随机间隔、复查免打扰、分段连续发送、计入限流。
 
-        返回 sent / quiet / send_failed。第一段发送成功就计入一次限流，后续分段不再重复记录。
+        返回 sent / quiet / send_failed，调用方据此决定如何记录结果：quiet 不是发送故障，
+        而是等到发送时已进入免打扰时段，这一条并没有发出去。
+        第一段发送成功就计入一次限流，后续分段不再重复记录。
         """
         self._sleep(self._limiter.wait_seconds())
         now = self._clock()
@@ -231,19 +226,24 @@ class AnswerService:
                 self._limiter.record(group_id, now)
         return "sent"
 
-    def _record(self, msg: NewMessage, question: str, answer: str, version: int, status: str) -> str:
-        self._db.add_qa(msg.group_id, msg.sender_name, question, answer, version, status, self._clock())
-        log.info("[qa] group_id=%s sort_seq=%s status=%s style_version=%s",
-                 msg.group_id, msg.sort_seq, status, version)
-        return status
+    def check_rate_limit(self, group_id: str, now: float) -> tuple[bool, str]:
+        """供关键词流程复用的限流检查（免打扰 + 每分钟/每小时上限）。"""
+        return self._limiter.check(group_id, now)
 
-    def _active_profile(self, version: int) -> StyleProfile:
+    def active_profile(self, version: int) -> StyleProfile:
+        """指定版本的风格档案。版本不存在或档案内容损坏时返回默认风格，不让整条流程因此失败。"""
         saved = self._db.get_style(version)
         if saved is None:
             return StyleProfile()
         try:
             return StyleProfile.from_json(saved[0])
         except ValueError as exc:
-            # 档案内容被破坏时退回默认风格并记录，不让整条问答流程因此失败
             log.error("[qa] style_profile_invalid style_version=%s error=%s", version, exc)
             return StyleProfile()
+
+    # ---- 内部 ----
+    def _record(self, msg: NewMessage, question: str, answer: str, version: int, status: str) -> str:
+        self._db.add_qa(msg.group_id, msg.sender_name, question, answer, version, status, self._clock())
+        log.info("[qa] group_id=%s sort_seq=%s status=%s style_version=%s",
+                 msg.group_id, msg.sort_seq, status, version)
+        return status

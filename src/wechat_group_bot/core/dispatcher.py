@@ -8,17 +8,23 @@ from wechat_group_bot.core.keyword import match_rule
 from wechat_group_bot.core.trigger import extract_question
 from wechat_group_bot.models import FILE_MSG, IMAGE_MSG, NewMessage
 
+# 入群通知（被邀请加入、扫码加入）的系统消息正文里都带有这句话；微信可能把它包在 XML 里，所以按包含判断
+JOIN_NOTICE_TEXT = "加入了群聊"
+
 
 @dataclass(frozen=True)
 class Route:
-    kind: str  # ignore | qa | keyword | sample | media
+    kind: str  # ignore | qa | keyword | sample | media | welcome
     question: str = ""
     rule: KeywordRule | None = None
 
 
 def route(msg: NewMessage, cfg: Config) -> Route:
-    if msg.is_self or msg.is_system:
+    if msg.is_self:
         return Route("ignore")
+    if msg.is_system:
+        # 入群通知是唯一需要回应的系统消息；其余系统消息（撤回、拍一拍等）不回复，也不写群聊样本
+        return Route("welcome") if JOIN_NOTICE_TEXT in msg.text else Route("ignore")
     # 图片与文件既不是提问，也不参与关键词匹配（文件名不是群友的发言）：
     # 它们只作为问答上下文，是否要看由之后提问的人决定
     if msg.msg_type in (IMAGE_MSG, FILE_MSG):

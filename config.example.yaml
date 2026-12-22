@@ -20,6 +20,11 @@ qa:
 # 查不到群名时才退回用群 ID；所以这里只填群 ID，不需要填群名
 groups: ["12345@chatroom"]
 keywords: []                   # 规则格式见设计文档第 10 节
+# 新成员欢迎：群里出现入群通知（被邀请加入、扫码加入）时，由模型按人设生成一两句欢迎语；欢迎语一律不点名、不使用 @
+welcome:
+  enabled: true
+  cooldown_minutes: 10         # 同一个群两次欢迎之间的最小间隔（分钟）；0 表示不设冷却，仍受限流约束
+  instruction: "简短友好，一两句话，介绍自己能帮忙做什么"   # 对欢迎语的额外要求，不能留空
 llm:
   base_url: "http://127.0.0.1:3425/v1"
   model: "auto/deepseek-v4.1-flash-1214"

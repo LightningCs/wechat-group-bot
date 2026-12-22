@@ -7,6 +7,7 @@ import pytest
 from tests.helpers import msg
 from wechat_group_bot.adapter import wechatauto_replica as adapter_module
 from wechat_group_bot.adapter.wechatauto_replica import TIE_OVERFETCH, WechatautoReplicaAdapter
+from wechat_group_bot.config import DEFAULT_MEDIA_DIR
 from wechat_group_bot.models import GroupInfo
 
 
@@ -354,6 +355,14 @@ def test_media_download_without_shard_passes_none(adapter, media):
     # 库的 shard 参数默认是 None：消息行没有分片信息时按 None 传，而不是空串
     adapter.download_image(msg("", msg_type="图片", local_id=3))
     assert media.calls == [("image", "1@chatroom", 3, "data/media", "best", None)]
+
+
+def test_media_dir_default_has_a_single_definition():
+    # 下载目录的默认值只在配置模块里定义一份，接入层引用的是同一个对象：
+    # 两处各写一份字符串，改了其中一处就会悄悄不一致
+    assert DEFAULT_MEDIA_DIR == "data/media"
+    assert adapter_module.DEFAULT_MEDIA_DIR is DEFAULT_MEDIA_DIR
+    assert WechatautoReplicaAdapter()._media_dir is DEFAULT_MEDIA_DIR
 
 
 def test_media_download_failure_returns_none(adapter, media, caplog):

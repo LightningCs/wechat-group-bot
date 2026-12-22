@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from typing import Callable
 
+from wechat_group_bot.config import DEFAULT_MEDIA_DIR
 from wechat_group_bot.models import (FILE_MSG, IMAGE_MSG, SYSTEM_MSG, TEXT_MSG, GroupInfo, NewMessage,
                                      SendResult)
 
@@ -22,8 +23,6 @@ APP_MSG_TYPE = "文件/链接/卡片"
 FILE_APPMSG_TYPE = "6"
 # 带 DOCTYPE / ENTITY 的 XML 不解析：正文来自群成员，实体展开可能耗尽内存
 _DOCTYPE_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)", re.IGNORECASE)
-
-DEFAULT_MEDIA_DIR = "data/media"
 
 # 批次上限切在一组重复 sort_seq 中间时，重新取整组所用的大上限
 TIE_OVERFETCH = 5000

@@ -228,6 +228,20 @@ def test_empty_media_dir_is_rejected(tmp_path, value):
         load_config(_write(tmp_path, data))
 
 
+@pytest.mark.parametrize("value", [0, -1, 1.5, "abc", True])
+def test_max_reply_chars_must_be_a_positive_integer(tmp_path, value):
+    # 回复长度的上限为 0 时每条回复都会被截成空串，负数会让切片丢掉末尾几个字而不是限制长度；
+    # 带小数的值若放行会被 int() 悄悄截断。这些都在加载配置时拦下
+    data = _base()
+    data["qa"] = {"max_reply_chars": value}
+    with pytest.raises(ConfigError, match="qa.max_reply_chars"):
+        load_config(_write(tmp_path, data))
+
+
+def test_max_reply_chars_defaults_to_800(tmp_path):
+    assert load_config(_write(tmp_path, _base())).max_reply_chars == 800
+
+
 # ---- 新成员欢迎 ----
 
 def test_welcome_settings_have_defaults_and_can_be_overridden(tmp_path):

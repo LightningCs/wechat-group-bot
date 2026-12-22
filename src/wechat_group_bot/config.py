@@ -364,7 +364,9 @@ def load_config(path: str | Path) -> Config:
         context_messages=int(_get_opt(raw, ("qa", "context_messages"), 10)),
         anonymize_context=bool(_get_opt(raw, ("qa", "anonymize_context"), False)),
         max_question_age_minutes=int(_get_opt(raw, ("qa", "max_question_age_minutes"), 10)),
-        max_reply_chars=int(_get_opt(raw, ("qa", "max_reply_chars"), 800)),
+        # 回复长度的上限为 0 时每条回复都会被截成空串，负数会让切片丢掉末尾几个字：必须是正整数
+        max_reply_chars=_parse_positive_int(
+            _get_opt(raw, ("qa", "max_reply_chars"), 800), "qa.max_reply_chars"),
         # 三个附件参数都是条数、时长或字数：负数没有意义，带小数的值若放行会被悄悄截断
         attachment_lookback_messages=_parse_non_negative_int(
             _get_opt(raw, ("qa", "attachment_lookback_messages"), 3), "qa.attachment_lookback_messages"),

@@ -115,8 +115,8 @@ class WeChatAdapter(Protocol):
 | `llm.model` | 必填 | 模型 ID |
 | `llm.timeout_seconds` | `60` | 单次调用超时 |
 | `llm.api_key` | 空 | 网关需要密钥时填写 |
-| `evolve.time` | `03:00` | 每日风格进化时间 |
-| `evolve.min_new_qa` | `20` | 自上次进化以来累计新增问答达到该数量时触发一次进化 |
+| `evolve.time` | — | 已废止（见 17.2）：风格进化改为按 `evolve.cron` 触发 |
+| `evolve.min_new_qa` | — | 已废止（见 17.2）：风格进化改为按 `evolve.cron` 触发 |
 | `evolve.chat_samples` | `200` | 每次进化使用的群聊样本条数 |
 | `evolve.qa_samples` | `50` | 每次进化使用的问答条数 |
 | `evolve.keep_versions` | `10` | 保留的历史风格版本数 |
@@ -304,7 +304,7 @@ class WeChatAdapter(Protocol):
 
 - **节奏**：每个白名单群独立计时，每 `chatter.interval_minutes`（默认 5 分钟）检查一次。
 - **首个周期**：程序启动时开始计第一个周期；启动后不满一个间隔时不主动发言。
-- **触发条件**：该群在这段时间内有智能体以外的成员发送的新消息；没有新消息的群不发言。
+- **触发条件**：该群在这段时间内有智能体以外的成员发送的新消息；没有新消息的群不发言，下一个周期从这次检查起算。停机期间积压的旧消息不算这段时间内的新消息。
 - **活跃消息**：以这段时间的群聊内容为场景，由模型按人设与风格档案生成 `chatter.messages_per_burst`（默认 2，范围 1–3）条简短消息，按 `chatter.burst_gap_seconds`（默认 8 秒）的间隔逐条发送。要求贴合正在聊的话题，不点名、不使用 @。
 - **对话窗口**：活跃消息发出后，该群进入持续 `chatter.listen_seconds`（默认 60 秒）的对话窗口。窗口内该群的每条新文本消息（智能体自己发的除外）都会得到回复，不需要 @，最多回复 `chatter.max_replies_per_window`（默认 3）条；窗口结束后恢复为只响应 @。
 - **频率约束**：活跃消息与窗口内的回复共用每个群每小时 `chatter.max_per_hour`（默认 6 条）的上限，不占用问答的额度；免打扰时段内不执行。

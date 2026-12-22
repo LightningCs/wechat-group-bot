@@ -50,6 +50,22 @@ def test_invalid_config_exits_with_2(tmp_path, capsys):
     assert "配置错误" in capsys.readouterr().err
 
 
+def test_check_hints_when_images_will_be_sent_to_the_main_model(tmp_path, capsys, monkeypatch):
+    # 没有单独配置视觉模型时，带图片的提问会发给 llm.model：check 命令要提示这个模型必须支持图片输入，
+    # 否则用户要到带图提问失败（并退回纯文字）时才发现
+    monkeypatch.setattr(cli, "_adapter_for", lambda cfg: SimpleNamespace(check=lambda: (True, "ok")))
+    monkeypatch.setattr(cli, "_llm_for", lambda cfg: SimpleNamespace(check=lambda: (True, "ok")))
+    monkeypatch.setattr(cli, "list_detected_accounts", lambda: [])
+    config = str(_config_path(tmp_path))
+    assert main(["check", "--config", config]) == 0
+    out = capsys.readouterr().out
+    assert "llm.vision_model" in out and "m1" in out and "支持图片输入" in out
+    # 配置了视觉模型：带图的请求发给它，不再提示
+    config = str(_config_path(tmp_path, llm={"model": "m1", "vision_model": "v1"}))
+    assert main(["check", "--config", config]) == 0
+    assert "支持图片输入" not in capsys.readouterr().out
+
+
 def _run_with_setup_logging(tmp_path, action) -> list[str]:
     """执行 setup_logging 后运行 action，返回日志目录里的文件名（已排序）。
 

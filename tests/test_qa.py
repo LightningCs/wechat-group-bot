@@ -1,17 +1,21 @@
+import base64
+import io
 import logging
 import threading
 from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
-from tests.helpers import TEST_NOW, FakeLLM, image_part, msg, write_config
+from tests.helpers import TEST_NOW, FakeLLM, msg, png_bytes, write_config
 from wechat_group_bot.adapter.fake import FakeAdapter
 from wechat_group_bot.agent import qa as qa_module
 from wechat_group_bot.agent.qa import (ANSWERED, LLM_FAILED, SEND_FAILED, SKIPPED_QUIET,
                                        SKIPPED_RATE_LIMIT, SKIPPED_STALE, AnswerService)
 from wechat_group_bot.config import KeywordRule
 from wechat_group_bot.core.ratelimit import RateLimiter
+from wechat_group_bot.utils import images as images_module
 
 
 def _local_ts(hour, minute=0, second=0):
@@ -165,31 +169,39 @@ def _attachment(tmp_path, name, data) -> str:
     return str(path)
 
 
+def _sent_image(content: list[dict]) -> Image.Image:
+    """取出提问内容里附带的图片：必须是 JPEG 的 data URL，返回解码后的图片。"""
+    part = content[-1]
+    assert part["type"] == "image_url"
+    url = part["image_url"]["url"]
+    assert url.startswith("data:image/jpeg;base64,")
+    image = Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1])))
+    image.load()
+    return image
+
+
 def test_recent_image_is_sent_with_the_question(tmp_path, db):
     # 提问之前最近 3 条消息里、5 分钟内的图片，以 base64 data URL 的形式与问题放进同一条 user 消息
     env = _make_env(tmp_path, db)
-    env.adapter.attachments[("1@chatroom", 1)] = _attachment(tmp_path, "shot.png", b"\x89PNG fake image")
+    env.adapter.attachments[("1@chatroom", 1)] = _attachment(tmp_path, "shot.png", png_bytes())
     context = [msg("", seq=1, msg_type="图片")]
     assert env.service.answer(msg("@小助手 图里写了什么", seq=2), "图里写了什么", context, now=TEST_NOW) == ANSWERED
-    assert env.llm.calls[0][1] == [
-        {"role": "user", "content": "甲: [图片]"},
-        {"role": "user", "content": [
-            {"type": "text", "text": "【本次提问】图里写了什么"},
-            image_part(b"\x89PNG fake image", "image/png"),
-        ]},
-    ]
+    assert env.llm.calls[0][1][:-1] == [{"role": "user", "content": "甲: [图片]"}]
+    content = env.llm.calls[0][1][-1]["content"]
+    assert content[0] == {"type": "text", "text": "【本次提问】图里写了什么"}
+    # 发送之前图片重新编码为 JPEG（小图不放大）
+    assert _sent_image(content).size == (4, 3)
 
 
 def test_image_and_file_are_both_attached(tmp_path, db):
     env = _make_env(tmp_path, db)
-    env.adapter.attachments[("1@chatroom", 1)] = _attachment(tmp_path, "shot.png", b"png data")
+    env.adapter.attachments[("1@chatroom", 1)] = _attachment(tmp_path, "shot.png", png_bytes())
     env.adapter.attachments[("1@chatroom", 2)] = _attachment(tmp_path, "说明.txt", "先安装再运行")
     context = [msg("", seq=1, msg_type="图片"), msg("说明.txt", seq=2, msg_type="文件")]
     env.service.answer(msg("@小助手 说说看", seq=3), "说说看", context, now=TEST_NOW)
-    assert env.llm.calls[0][1][-1]["content"] == [
-        {"type": "text", "text": "【本次提问】说说看\n附件内容（节选）：\n先安装再运行"},
-        image_part(b"png data"),
-    ]
+    content = env.llm.calls[0][1][-1]["content"]
+    assert content[0] == {"type": "text", "text": "【本次提问】说说看\n附件内容（节选）：\n先安装再运行"}
+    assert _sent_image(content).size == (4, 3)
 
 
 def test_file_text_is_appended_to_the_question(tmp_path, db):
@@ -247,7 +259,7 @@ def test_unreadable_attachments_are_skipped(tmp_path, db, caplog):
 def test_attachment_lookback_counts_messages_before_the_question(tmp_path, db, lookback, attached):
     # 只在提问之前的最近 N 条消息里找附件（qa.attachment_lookback_messages）；配成 0 表示不附带附件
     env = _make_env(tmp_path, db, qa={"attachment_lookback_messages": lookback})
-    env.adapter.attachments[("1@chatroom", 1)] = _attachment(tmp_path, "shot.png", b"png data")
+    env.adapter.attachments[("1@chatroom", 1)] = _attachment(tmp_path, "shot.png", png_bytes())
     context = [msg("", seq=1, msg_type="图片"), msg("甲", seq=2)]
     env.service.answer(msg("@小助手 看图", seq=3), "看图", context, now=TEST_NOW)
     assert isinstance(env.llm.calls[0][1][-1]["content"], list) is attached
@@ -257,7 +269,7 @@ def test_attachment_lookback_counts_messages_before_the_question(tmp_path, db, l
 def test_attachments_older_than_max_age_are_ignored(tmp_path, db, minutes, attached):
     # 距提问超过 qa.attachment_max_age_minutes（默认 5 分钟）的附件不采用：群里的图片来来去去，太旧的多半与提问无关
     env = _make_env(tmp_path, db)
-    env.adapter.attachments[("1@chatroom", 1)] = _attachment(tmp_path, "shot.png", b"png data")
+    env.adapter.attachments[("1@chatroom", 1)] = _attachment(tmp_path, "shot.png", png_bytes())
     context = [msg("", seq=1, msg_type="图片", msg_time=TEST_NOW - minutes * 60)]
     env.service.answer(msg("@小助手 看图", seq=2, msg_time=TEST_NOW), "看图", context, now=TEST_NOW)
     assert isinstance(env.llm.calls[0][1][-1]["content"], list) is attached
@@ -266,17 +278,18 @@ def test_attachments_older_than_max_age_are_ignored(tmp_path, db, minutes, attac
 def test_the_nearest_image_and_file_are_used(tmp_path, db):
     # 范围内有多张图片、多个文件时，各取离提问最近的一个
     env = _make_env(tmp_path, db, qa={"attachment_lookback_messages": 4})
-    env.adapter.attachments[("1@chatroom", 1)] = _attachment(tmp_path, "old.png", b"old image")
+    env.adapter.attachments[("1@chatroom", 1)] = _attachment(tmp_path, "old.png", png_bytes(color=(0, 0, 255)))
     env.adapter.attachments[("1@chatroom", 2)] = _attachment(tmp_path, "old.txt", b"old text")
-    env.adapter.attachments[("1@chatroom", 3)] = _attachment(tmp_path, "new.png", b"new image")
+    env.adapter.attachments[("1@chatroom", 3)] = _attachment(tmp_path, "new.png", png_bytes())
     env.adapter.attachments[("1@chatroom", 4)] = _attachment(tmp_path, "new.txt", b"new text")
     context = [msg("", seq=1, msg_type="图片"), msg("old.txt", seq=2, msg_type="文件"),
                msg("", seq=3, msg_type="图片"), msg("new.txt", seq=4, msg_type="文件")]
     env.service.answer(msg("@小助手 说说看", seq=5), "说说看", context, now=TEST_NOW)
-    assert env.llm.calls[0][1][-1]["content"] == [
-        {"type": "text", "text": "【本次提问】说说看\n附件内容（节选）：\nnew text"},
-        image_part(b"new image"),
-    ]
+    content = env.llm.calls[0][1][-1]["content"]
+    assert content[0] == {"type": "text", "text": "【本次提问】说说看\n附件内容（节选）：\nnew text"}
+    # 附带的是离提问最近的那张图片（红色），而不是更早的那张（蓝色）
+    red, green, blue = _sent_image(content).getpixel((2, 1))
+    assert red > 200 and green < 60 and blue < 60
 
 
 def test_attachment_handling_gives_up_after_timeout(tmp_path, db, monkeypatch, caplog):
@@ -291,7 +304,7 @@ def test_attachment_handling_gives_up_after_timeout(tmp_path, db, monkeypatch, c
             return super().download_file(message)
 
     env = _make_env(tmp_path, db, adapter=SlowAdapter())
-    env.adapter.attachments[("1@chatroom", 1)] = _attachment(tmp_path, "shot.png", b"png data")
+    env.adapter.attachments[("1@chatroom", 1)] = _attachment(tmp_path, "shot.png", png_bytes())
     env.adapter.attachments[("1@chatroom", 2)] = _attachment(tmp_path, "说明.txt", "先安装再运行")
     context = [msg("", seq=1, msg_type="图片"), msg("说明.txt", seq=2, msg_type="文件")]
     try:
@@ -299,8 +312,65 @@ def test_attachment_handling_gives_up_after_timeout(tmp_path, db, monkeypatch, c
             assert env.service.answer(msg("@小助手 说说看", seq=3), "说说看", context, now=TEST_NOW) == ANSWERED
     finally:
         release.set()  # 让后台线程结束
-    assert env.llm.calls[0][1][-1]["content"] == [
-        {"type": "text", "text": "【本次提问】说说看"},
-        image_part(b"png data"),
-    ]
+    content = env.llm.calls[0][1][-1]["content"]
+    assert content[0] == {"type": "text", "text": "【本次提问】说说看"}
+    assert _sent_image(content).size == (4, 3)
     assert "[qa] attachment_timeout group_id=1@chatroom sort_seq=3 seconds=0.05" in caplog.text
+
+
+# ---- 带图片的请求失败时的回退 ----
+
+class ImageRejectingLLM(FakeLLM):
+    """带图片的请求一律失败（如模型不支持图片输入、视觉模型不可用）；纯文字的请求照常返回预设回复。"""
+
+    def chat(self, system_prompt, messages):
+        self.calls.append((system_prompt, messages))
+        if any(isinstance(message.get("content"), list) for message in messages):
+            raise RuntimeError("model does not support images")
+        return self.replies.pop(0)
+
+
+def test_image_request_falls_back_to_text_only_when_the_model_call_fails(tmp_path, db, caplog):
+    # 主模型不支持图片、或视觉模型不可用时，带图的提问不能就此失败：去掉图片重试一次，照常回答文字问题
+    env = _make_env(tmp_path, db, llm=ImageRejectingLLM("这是回答"))
+    env.adapter.attachments[("1@chatroom", 1)] = _attachment(tmp_path, "shot.png", png_bytes())
+    env.adapter.attachments[("1@chatroom", 2)] = _attachment(tmp_path, "说明.txt", "先安装再运行")
+    context = [msg("", seq=1, msg_type="图片"), msg("说明.txt", seq=2, msg_type="文件")]
+    with caplog.at_level(logging.WARNING, logger="wechat_group_bot.qa"):
+        assert env.service.answer(msg("@小助手 说说看", seq=3), "说说看", context, now=TEST_NOW) == ANSWERED
+    assert env.adapter.sent == [("1@chatroom", "这是回答")]
+    # 只重试一次，且不再带图片：问题与文件内容照常交给模型
+    assert len(env.llm.calls) == 2
+    assert env.llm.calls[1][1][-1] == {
+        "role": "user", "content": "【本次提问】说说看\n附件内容（节选）：\n先安装再运行"}
+    assert "[qa] vision_failed_fallback group_id=1@chatroom sort_seq=3" in caplog.text
+    assert "does not support images" in caplog.text
+
+
+def test_question_fails_when_the_text_only_retry_also_fails(tmp_path, db, caplog):
+    env = _make_env(tmp_path, db)
+    env.adapter.attachments[("1@chatroom", 1)] = _attachment(tmp_path, "shot.png", png_bytes())
+    env.llm.error = RuntimeError("网关不可用")
+    with caplog.at_level(logging.WARNING, logger="wechat_group_bot.qa"):
+        result = env.service.answer(msg("@小助手 看图", seq=2), "看图", [msg("", seq=1, msg_type="图片")], now=TEST_NOW)
+    # 两次都失败：记为 llm_failed，不发送
+    assert result == LLM_FAILED
+    assert len(env.llm.calls) == 2 and env.adapter.sent == []
+    assert "[qa] vision_failed_fallback group_id=1@chatroom sort_seq=2" in caplog.text
+    assert "[qa] llm_failed group_id=1@chatroom sort_seq=2" in caplog.text
+    # 不带图片的提问失败时不重试：没有可以退回的形式
+    env.llm.calls.clear()
+    assert env.service.answer(msg("@小助手 再问", seq=3), "再问", [], now=TEST_NOW) == LLM_FAILED
+    assert len(env.llm.calls) == 1
+
+
+def test_images_over_the_size_limit_are_skipped(tmp_path, db, caplog, monkeypatch):
+    # 磁盘上超过大小上限的图片不读取（见 utils/images.py）：只回答文字，并记录原因
+    monkeypatch.setattr(images_module, "IMAGE_MAX_BYTES", 10)
+    env = _make_env(tmp_path, db)
+    env.adapter.attachments[("1@chatroom", 1)] = _attachment(tmp_path, "huge.png", png_bytes())
+    with caplog.at_level(logging.INFO, logger="wechat_group_bot.qa"):
+        assert env.service.answer(msg("@小助手 看图", seq=2), "看图",
+                                  [msg("", seq=1, msg_type="图片")], now=TEST_NOW) == ANSWERED
+    assert env.llm.calls[0][1][-1] == {"role": "user", "content": "【本次提问】看图"}
+    assert "[qa] attachment_image_too_large group_id=1@chatroom sort_seq=1" in caplog.text

@@ -17,6 +17,7 @@ from wechat_group_bot.core.trigger import is_stale
 from wechat_group_bot.models import FILE_MSG, IMAGE_MSG, NewMessage
 from wechat_group_bot.storage.db import Database
 from wechat_group_bot.utils.documents import extract_text
+from wechat_group_bot.utils.images import encode_image
 from wechat_group_bot.utils.text import split_text
 
 log = logging.getLogger("wechat_group_bot.qa")
@@ -37,8 +38,9 @@ QUESTION_MARK = "【本次提问】"
 # 附件处理（下载、解析）的最长等待时间。主循环是单线程的：附件处理得再久，也不能让轮询一直停在这里
 ATTACHMENT_TIMEOUT_SECONDS = 60
 ATTACHMENT_LABEL = "附件内容（节选）："
-# 模型网关能识别的图片格式。库解密不出这些格式时会把原始数据存成 .wxgf 等文件，模型看不了，这样的图片不发送
-_IMAGE_MIME_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif"}
+# 模型网关能识别的图片格式。库解密不出这些格式时会把原始数据存成 .wxgf 等文件，模型看不了，这样的图片不发送。
+# 认可的图片在发送前统一压缩并转成 JPEG（见 utils/images.py），所以 data URL 的 MIME 类型固定是 image/jpeg
+_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".gif"})
 
 
 def _nearest_attachments(question: NewMessage, context: list[NewMessage], lookback: int,
@@ -72,7 +74,8 @@ class AnswerService:
     def answer(self, msg: NewMessage, question: str, context: list[NewMessage], now: float) -> str:
         """处理一条提问，返回写入 qa_log 的状态。
 
-        提问之前紧挨着的图片与文件会随问题一并交给模型；附件拿不到时照常只回答文字。
+        提问之前紧挨着的图片与文件会随问题一并交给模型；附件拿不到时照常只回答文字，
+        带图片的请求失败时也退回只带文字的请求重试一次。
         """
         if is_stale(msg, now, self._cfg.max_question_age_minutes):
             return self._record(msg, question, "", 0, SKIPPED_STALE)
@@ -86,10 +89,8 @@ class AnswerService:
         messages = build_context_messages(context, self._cfg.anonymize_context)
         # 明确标出本次要回答的提问，避免模型把上下文里其他人的发言也当作问题逐条回应
         messages.append({"role": "user", "content": self._question_content(msg, question, context)})
-        try:
-            reply = self._llm.chat(system_prompt, messages)
-        except Exception as exc:
-            log.error("[qa] llm_failed group_id=%s sort_seq=%s error=%s", msg.group_id, msg.sort_seq, exc)
+        reply = self._generate_reply(system_prompt, messages, msg)
+        if reply is None:
             return self._record(msg, question, "", version, LLM_FAILED)
         if not reply:
             log.error("[qa] llm_empty_reply group_id=%s sort_seq=%s", msg.group_id, msg.sort_seq)
@@ -102,6 +103,29 @@ class AnswerService:
             status = SKIPPED_QUIET if send_status == "quiet" else SEND_FAILED
             return self._record(msg, question, reply, version, status)
         return self._record(msg, question, reply, version, ANSWERED)
+
+    def _generate_reply(self, system_prompt: str, messages: list[dict], msg: NewMessage) -> str | None:
+        """调用模型生成回答，失败时返回 None（原因已经记录，调用方只需记为 llm_failed）。
+
+        带图片的请求失败时（主模型不支持图片输入、视觉模型不可用等），去掉图片再试一次：
+        附件只是提问的补充，不能因为图片让整个问题得不到回答。
+        """
+        try:
+            return self._llm.chat(system_prompt, messages)
+        except Exception as exc:
+            content = messages[-1]["content"]
+            if not isinstance(content, list):
+                log.error("[qa] llm_failed group_id=%s sort_seq=%s error=%s", msg.group_id, msg.sort_seq, exc)
+                return None
+            log.warning("[qa] vision_failed_fallback group_id=%s sort_seq=%s error=%s",
+                        msg.group_id, msg.sort_seq, exc)
+            # 多段内容的第一段是文字（问题与文件内容），其余各段是图片：重试时只保留文字那一段
+            retry = messages[:-1] + [{"role": "user", "content": content[0]["text"]}]
+        try:
+            return self._llm.chat(system_prompt, retry)
+        except Exception as exc:
+            log.error("[qa] llm_failed group_id=%s sort_seq=%s error=%s", msg.group_id, msg.sort_seq, exc)
+            return None
 
     # ---- 提问附带的附件 ----
     def _question_content(self, msg: NewMessage, question: str, context: list[NewMessage]) -> str | list[dict]:
@@ -163,16 +187,24 @@ class AnswerService:
         return path
 
     def _image_data_url(self, media: NewMessage) -> str | None:
-        """把图片消息下载下来并转成可随请求发送的 data URL；下载不到或格式模型无法识别时返回 None。"""
+        """把图片消息下载下来、压缩后转成可随请求发送的 data URL。
+
+        下载不到、格式模型无法识别、文件超过大小上限时返回 None。图片先按 utils/images.py 压缩：
+        微信里的截图、照片动辄几千像素，原样发送既慢又占上下文，还可能超过网关的图片上限。
+        """
         path = self._download("image", media, self._adapter.download_image)
         if path is None:
             return None
-        mime = _IMAGE_MIME_TYPES.get(Path(path).suffix.lower())
-        if mime is None:
+        if Path(path).suffix.lower() not in _IMAGE_SUFFIXES:
             log.info("[qa] attachment_unsupported_format kind=image group_id=%s sort_seq=%s path=%s",
                      media.group_id, media.sort_seq, path)
             return None
-        return f"data:{mime};base64,{base64.b64encode(Path(path).read_bytes()).decode()}"
+        data = encode_image(path)
+        if data is None:
+            log.info("[qa] attachment_image_too_large group_id=%s sort_seq=%s path=%s",
+                     media.group_id, media.sort_seq, path)
+            return None
+        return f"data:image/jpeg;base64,{base64.b64encode(data).decode()}"
 
     def _file_text(self, media: NewMessage) -> str | None:
         """把文件消息下载下来并提取开头的文本；下载不到或提取不出内容时返回 None。"""

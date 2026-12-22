@@ -101,6 +101,10 @@ def cmd_check(args) -> int:
     results = [("微信数据库", *adapter.check()), ("模型网关", *llm.check())]
     for name, ok, detail in results:
         print(f"[{'通过' if ok else '失败'}] {name}：{detail}")
+    if not cfg.llm_vision_model:
+        # 没有单独配置视觉模型时，带图片的请求会发给 llm.model；它若不支持图片输入，带图的提问只能退回纯文字回答。
+        # 这一点要到带图提问时才暴露，检查环境时先提示出来
+        print(f"提示：未配置 llm.vision_model，提问附带的图片将发送给模型 {cfg.llm_model}，请确认它支持图片输入。")
     _print_detected_accounts(cfg)
     return 0 if all(ok for _, ok, _ in results) else 1
 

@@ -96,3 +96,4 @@ uv run python -m wechat_group_bot style evolve --now
 - 问答和风格进化会把群聊内容发送到模型服务，提问附带的图片与文件内容也会一并发送。
 - 发送消息依赖可见的微信窗口；锁屏或远程桌面最小化时发送会失败。
 - 发消息时程序按群名打开微信会话：如果目标群和微信里的另一个群重名，程序不会发送，并在日志里记录 `duplicate_group_name`，需要先把其中一个群改名。
+- 回复里的 emoji 依赖 `wechatauto-replica` 通过剪贴板粘贴输入文字（`send_msg`：先写剪贴板再 Ctrl+V）。剪贴板粘贴失败时库会回退成输入法逐字输入，那种方式打不出 emoji，这时回复里的 emoji 可能丢失。

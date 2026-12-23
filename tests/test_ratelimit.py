@@ -38,10 +38,28 @@ def test_restore_rebuilds_hourly_limit_from_send_history(db, tmp_path):
     now = _ts(12)
     for offset in (1800, 1700, 1600, 1500, 1400):  # 都在最近一小时内，但都已超过一分钟
         db.add_qa("1@chatroom", "甲", "问", "答", 0, "answered", now=now - offset)
+    # 窗口内回复计入问答额度：重启后同样要占问答的每小时上限
+    for offset in (1800, 1700, 1600, 1500, 1400):
+        db.add_qa("2@chatroom", "甲", "追问", "回复", 0, "conversation_answered", now=now - offset)
     assert rl.check("1@chatroom", now) == (True, "")
     rl.restore(db, now)
     assert rl.check("1@chatroom", now) == (False, "hourly")
-    assert rl.check("2@chatroom", now) == (True, "")
+    assert rl.check("2@chatroom", now) == (False, "hourly")
+    assert rl.check("3@chatroom", now) == (True, "")
+
+
+def test_check_can_ignore_the_per_minute_cap(tmp_path):
+    # 对话窗口内的回复只受每小时额度与免打扰约束（每分钟上限是问答的发送节奏，窗口内的连续回复不受它限制）
+    rl = RateLimiter(write_config(tmp_path, limit={"min_interval_seconds": [0, 0],
+                                                   "per_group_hourly": 3, "per_group_per_minute": 1}))
+    now = _ts(12)
+    rl.record("g", now)
+    rl.record("g", now + 10)
+    assert rl.check("g", now + 11) == (False, "per_minute")
+    assert rl.check("g", now + 11, per_minute=False) == (True, "")
+    rl.record("g", now + 12)
+    assert rl.check("g", now + 13, per_minute=False) == (False, "hourly")
+    assert rl.check("g", _ts(23, 30), per_minute=False) == (False, "quiet")
 
 
 def test_restore_rebuilds_per_minute_limit_and_skips_expired(db, tmp_path):

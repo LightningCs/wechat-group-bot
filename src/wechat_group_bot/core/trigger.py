@@ -11,7 +11,7 @@ _SEPARATORS = " \u2005\u00a0:：,，"
 
 
 def extract_question(msg: NewMessage, nickname: str, prefixes: tuple[str, ...]) -> str | None:
-    """返回去掉触发词后的问题；没有触发或问题为空时返回 None。"""
+    """返回去掉触发词后的问题；没有触发时返回 None，只 @ 了昵称而没说话时返回空字符串。"""
     if msg.is_self or msg.is_system:
         return None
     text = msg.text.strip()
@@ -29,6 +29,10 @@ def extract_question(msg: NewMessage, nickname: str, prefixes: tuple[str, ...]) 
     if question is None:
         return None
     question = question.strip(_SEPARATORS).strip()
+    # 只 @ 了昵称、没有其余内容：返回空字符串（被 @ 了但没说话），与没有触发（None）区分开，
+    # 由主循环决定是等待同一发送者补充问题还是按固定提示语回答；只有前缀、后面没内容的仍视为没有触发
+    if mention is not None:
+        return question
     return question or None
 
 

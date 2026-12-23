@@ -15,6 +15,7 @@ from wechat_group_bot.agent.llm_client import LLMClient
 from wechat_group_bot.agent.persona import StyleProfile
 from wechat_group_bot.config import Config
 from wechat_group_bot.storage.db import Database
+from wechat_group_bot.utils.images import prune_sticker_screenshots
 from wechat_group_bot.utils.text import strip_code_fence
 
 log = logging.getLogger("wechat_group_bot.evolve")
@@ -62,7 +63,8 @@ class Evolver:
         """执行一次进化，返回新版本号；跳过或失败时返回 None。
 
         无论以哪种方式结束（跳过、模型失败、输出非法、成功），都会清理过期的群聊样本、
-        关键词命中与问答记录：否则模型持续失败或长期没有新样本时，过期数据会一直留在库里。
+        关键词命中与问答记录，以及 media_dir 里超过 1 天的表情包截图：否则模型持续失败或长期没有新样本时，
+        过期数据会一直留在库里（截图每次识别收到的表情包都会存一张，没有人清理会越积越多）。
         """
         try:
             return self._evolve(now)
@@ -70,6 +72,9 @@ class Evolver:
             self._db.prune(chat_days=self._cfg.chat_sample_retention_days,
                            hit_days=self._cfg.keyword_hit_retention_days,
                            qa_days=self._cfg.qa_retention_days, now=now)
+            removed = prune_sticker_screenshots(self._cfg.media_dir, now)
+            if removed:
+                log.info("[evolve] sticker_screenshots_pruned removed=%s", removed)
 
     def _evolve(self, now: float) -> int | None:
         last = float(self._db.get_setting("last_evolve_at", "0") or 0)

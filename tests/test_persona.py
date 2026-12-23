@@ -4,7 +4,7 @@ import pytest
 
 from tests.helpers import msg
 from wechat_group_bot.agent.persona import (
-    RULES_WITHOUT_QUESTION_MARK, StyleProfile, build_context_messages, render_system_prompt)
+    REPLY_RULES, RULES_WITHOUT_QUESTION_MARK, StyleProfile, build_context_messages, render_system_prompt)
 
 
 def test_profile_json_roundtrip_and_validation():
@@ -32,12 +32,23 @@ def test_render_empty_and_full_profile():
 
 
 def test_render_system_prompt_accepts_other_rules():
-    # 「只回答本次提问」只适用于请求里确实标出了「本次提问」的问答（如欢迎语、主动发言就没有这样的消息），
+    # 「只回答本次提问」只适用于请求里确实标出了「本次提问」的问答（如欢迎语就没有这样的消息），
     # 但「不要 @、不要点名」对发给群里的每类消息都适用
     prompt = render_system_prompt("你是小助手", StyleProfile(), rules=RULES_WITHOUT_QUESTION_MARK)
     assert "只回答标记为「本次提问」" not in prompt and "本次提问" not in prompt
     assert "不要使用 @" in prompt and "提到群友" in prompt
     assert "严格遵守以上人设" in prompt and "默认风格" in prompt
+
+
+def test_reply_rules_allow_emoji():
+    # 两套回答规则（问答与对话窗口；欢迎语）都要说明可以使用 emoji：缺了哪一套，对应场景的回复就不会出现 emoji。
+    # 说明里同时写明两条约束——不要求每句都带（满屏 emoji 显得刻意）、不用 emoji 代替文字内容（否则模型可能只回一串表情）
+    for rules in (REPLY_RULES, RULES_WITHOUT_QUESTION_MARK):
+        assert rules.count("- 可以自然地使用 emoji") == 1
+        # emoji 规则排在「不要使用 @」之后
+        assert rules.index("不要使用 @") < rules.index("emoji")
+        assert "不要求每句都带" in rules and "不要用 emoji 代替" in rules
+    assert "emoji" in render_system_prompt("你是小助手", StyleProfile())
 
 
 def test_context_roles_and_anonymization():
@@ -76,3 +87,11 @@ def test_context_media_placeholders():
     assert [c["content"] for c in build_context_messages([msg("", msg_type="文件")], anonymize=True)] == [
         "成员1: [文件]",
     ]
+
+
+def test_context_shows_a_placeholder_for_stickers():
+    # 表情包消息的正文是空的（内容加密存放），上下文里用占位符代替，模型才知道群友发过表情
+    context = build_context_messages([msg("", msg_type="动画表情"), msg("", msg_type="动画表情", is_self=True)],
+                                     anonymize=False)
+    assert context == [{"role": "user", "content": "甲: [表情包]"},
+                       {"role": "assistant", "content": "[表情包]"}]

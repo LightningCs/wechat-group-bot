@@ -25,6 +25,7 @@ SENT = "welcome_sent"
 SKIPPED_COOLDOWN = "welcome_skipped_cooldown"
 SKIPPED_RATE_LIMIT = "welcome_skipped_rate_limit"
 SKIPPED_QUIET = "welcome_skipped_quiet"
+SKIPPED_DESKTOP = "welcome_skipped_desktop"
 FAILED = "welcome_failed"
 
 # 写入 qa_log.question 的固定说明文字：欢迎不是提问，没有问题可记
@@ -36,7 +37,8 @@ class WelcomeService:
 
     def __init__(self, db: Database, adapter: WeChatAdapter, llm: LLMClient, cfg: Config,
                  limiter: RateLimiter, clock: Callable[[], float] = time.time,
-                 sleep: Callable[[float], None] = time.sleep):
+                 sleep: Callable[[float], None] = time.sleep,
+                 desktop_ready: Callable[[], bool] | None = None):
         self._db = db
         self._llm = llm
         self._cfg = cfg
@@ -44,7 +46,7 @@ class WelcomeService:
         self._clock = clock
         # 发送与风格档案的读取沿用问答服务的实现：欢迎语与问答走同一个发送过程（随机等待、发送前复查
         # 免打扰、分段发送、计入限流），而不在这里另写一份。限流器是同一个实例，两边的发送额度才会合并计算
-        self._sender = AnswerService(db, adapter, llm, cfg, limiter, clock, sleep)
+        self._sender = AnswerService(db, adapter, llm, cfg, limiter, clock, sleep, desktop_ready=desktop_ready)
 
     def welcome(self, msg: NewMessage, now: float) -> str | None:
         """处理一条入群通知，返回写入 qa_log 的状态；配置里关闭了欢迎时什么都不做，返回 None。
@@ -87,7 +89,8 @@ class WelcomeService:
         send_status = self._sender.send_reply(msg.group_id, text[: self._cfg.max_reply_chars])
         if send_status != "sent":
             # 发送前复查到免打扰时段：这条没有发出去，属于跳过而不是故障
-            status = SKIPPED_QUIET if send_status == "quiet" else FAILED
+            status = (SKIPPED_QUIET if send_status == "quiet"
+                      else SKIPPED_DESKTOP if send_status == "desktop_unavailable" else FAILED)
             return self._record(msg, reply, version, status)
         return self._record(msg, reply, version, SENT)
 

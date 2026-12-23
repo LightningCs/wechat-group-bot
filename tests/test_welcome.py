@@ -6,7 +6,7 @@ from tests.helpers import TEST_NOW, FakeLLM, msg, write_config
 from wechat_group_bot.adapter.fake import FakeAdapter
 from wechat_group_bot.agent.evolve import Evolver
 from wechat_group_bot.agent.welcome import (
-    FAILED, SENT, SKIPPED_COOLDOWN, SKIPPED_QUIET, SKIPPED_RATE_LIMIT, WelcomeService)
+    FAILED, SENT, SKIPPED_COOLDOWN, SKIPPED_DESKTOP, SKIPPED_QUIET, SKIPPED_RATE_LIMIT, WelcomeService)
 from wechat_group_bot.core.ratelimit import RateLimiter
 
 WELCOME_TEXT = "欢迎加入！有不懂的随时问我。"
@@ -193,6 +193,16 @@ def test_welcome_is_cut_to_max_reply_chars(tmp_path, db):
     env = _make_env(tmp_path, db, qa={"max_reply_chars": 5})
     assert env.service.welcome(_join(), now=TEST_NOW) == SENT
     assert env.adapter.sent == [("1@chatroom", WELCOME_TEXT[:5])]
+
+
+def test_welcome_records_desktop_skip_status(tmp_path, db):
+    # 熄屏/锁屏等满时效仍未恢复：欢迎语记为 welcome_skipped_desktop（跳过而不是发送故障），也不开启这个群的欢迎冷却
+    env = _make_env(tmp_path, db)
+    env.service._sender.send_reply = lambda *a, **k: "desktop_unavailable"
+    assert env.service.welcome(_join(seq=7), now=TEST_NOW) == SKIPPED_DESKTOP
+    assert env.adapter.sent == []
+    assert db.last_welcome_time("1@chatroom") is None
+    assert _qa_rows(db) == [("", "新成员加入", WELCOME_TEXT, 0, SKIPPED_DESKTOP)]
 
 
 def test_welcome_never_starts_with_a_mention(tmp_path, db):

@@ -1,12 +1,14 @@
 """SQLite 访问层。
 
-记录游标、问答、关键词命中、风格档案版本、群聊样本与设置；所有时间字段都是 epoch 秒。
+记录游标、问答、关键词命中、风格档案版本、群聊样本、表情包索引与设置；所有时间字段都是 epoch 秒。
 风格档案的「当前生效版本」保存在 settings 表里，每次组装提示词时都会读取，
 因此回退风格后不需要重启进程。
 """
 from __future__ import annotations
 
+import json
 import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
 
 SCHEMA = """
@@ -50,6 +52,16 @@ CREATE TABLE IF NOT EXISTS chat_sample (
     sender_alias TEXT NOT NULL,
     text         TEXT NOT NULL,
     msg_time     REAL NOT NULL,
+    created_at   REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sticker (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_name    TEXT UNIQUE NOT NULL,
+    description  TEXT NOT NULL DEFAULT '',
+    tags         TEXT NOT NULL DEFAULT '[]',
+    width        INTEGER NOT NULL,
+    height       INTEGER NOT NULL,
+    is_animated  INTEGER NOT NULL DEFAULT 0,
     created_at   REAL NOT NULL
 );
 """
@@ -149,10 +161,11 @@ class Database:
 
     # ---- 限流状态恢复 ----
     def recent_send_times(self, since: float) -> list[tuple[str, float]]:
-        """自 since 起每个群实际发出回复的时间 (group_id, 时间)，按时间升序；用于重启后恢复限流计数。
+        """自 since 起每个群实际发出回复的时间 (group_id, 时间)，按时间升序；用于重启后恢复问答限流计数。
 
         问答取 status='answered' 的记录，欢迎语取 status='welcome_sent' 的记录，关键词取已回复（replied=1）的命中，
-        三者都只在发送成功后才写入。
+        对话窗口内的回复取 status='conversation_answered' 的记录：它计入问答的每小时额度，重启后仍要占额度。
+        以上都只在发送成功后才写入。
         写入时间比限流器记下的发送时刻略晚（相差一次发送的耗时），恢复出的限流窗口因此最多短几秒。
         """
         rows = self._conn.execute(
@@ -163,24 +176,14 @@ class Database:
             SELECT group_id, created_at FROM qa_log
              WHERE status = 'welcome_sent' AND created_at >= ?
             UNION ALL
+            SELECT group_id, created_at FROM qa_log
+             WHERE status = 'conversation_answered' AND created_at >= ?
+            UNION ALL
             SELECT group_id, replied_at FROM keyword_hit
              WHERE replied = 1 AND replied_at >= ?
              ORDER BY sent_at
             """,
-            (since, since, since),
-        ).fetchall()
-        return [(str(row[0]), float(row[1])) for row in rows]
-
-    def recent_qa_send_times(self, statuses: tuple[str, ...], since: float) -> list[tuple[str, float]]:
-        """自 since 起、状态在 statuses 里的问答记录的 (group_id, 时间)，按时间升序。
-
-        调用方只应传入「发送成功后才写入」的状态：主动活跃的限流计数在重启后靠它恢复
-        （chatter_sent 与 conversation_answered），没发出去的记录不占额度。
-        """
-        rows = self._conn.execute(
-            "SELECT group_id, created_at AS sent_at FROM qa_log"
-            f" WHERE status IN ({', '.join('?' for _ in statuses)}) AND created_at >= ? ORDER BY sent_at",
-            (*statuses, since),
+            (since, since, since, since),
         ).fetchall()
         return [(str(row[0]), float(row[1])) for row in rows]
 
@@ -251,28 +254,75 @@ class Database:
         ).fetchall()
         return [dict(r) for r in reversed(rows)]
 
-    def chat_samples_since(self, group_id: str, since: float, limit: int) -> list[dict]:
-        """某个群自 since 以来发出的群聊样本，按写入先后排列（旧的在前），最多 limit 条（取最近的）。
-
-        主动活跃以这段时间的群聊为场景。不能先取全库最近 limit 条再按群过滤：
-        其他群的消息一多，就会把这个群的样本挤出结果，让这个群看起来「没有新消息」。
-        筛选用的是消息的发送时间 msg_time，而不是写入时间 created_at：停机期间积压的消息在重启后才处理，
-        写入时间是「现在」，按它筛选会把一小时前的聊天当成群里正在聊的话题。
-        """
-        if limit <= 0:
-            return []
-        rows = self._conn.execute(
-            "SELECT group_id, sender_alias, text, msg_time FROM chat_sample"
-            " WHERE group_id = ? AND msg_time >= ? ORDER BY id DESC LIMIT ?",
-            (group_id, since, limit),
-        ).fetchall()
-        return [dict(r) for r in reversed(rows)]
-
     def count_chat_samples_since(self, since: float) -> int:
         row = self._conn.execute(
             "SELECT COUNT(*) FROM chat_sample WHERE created_at >= ?", (since,)
         ).fetchone()
         return int(row[0])
+
+    # ---- 表情包库 ----
+    # description 为空表示这张图还没得到描述（看图模型调用失败或返回的内容不合法），等待下次扫描重试
+    def add_sticker(self, file_name: str, description: str, tags: Iterable[str], width: int, height: int,
+                    is_animated: int, now: float) -> int:
+        """登记一张表情图，返回编号。file_name 在表里唯一：同一个文件只对应一条记录。"""
+        cur = self._conn.execute(
+            "INSERT INTO sticker (file_name, description, tags, width, height, is_animated, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (file_name, description, json.dumps(list(tags), ensure_ascii=False), width, height, is_animated, now),
+        )
+        self._conn.commit()
+        return int(cur.lastrowid)
+
+    def get_sticker(self, sticker_id: int) -> dict | None:
+        """按编号取一条表情记录；没有这个编号时返回 None。"""
+        row = self._conn.execute("SELECT * FROM sticker WHERE id = ?", (sticker_id,)).fetchone()
+        return self._sticker_row(row) if row else None
+
+    def list_stickers(self) -> list[dict]:
+        """全部表情记录（含还没得到描述的），按编号升序。"""
+        rows = self._conn.execute("SELECT * FROM sticker ORDER BY id").fetchall()
+        return [self._sticker_row(row) for row in rows]
+
+    def sticker_file_names(self) -> set[str]:
+        """已经建立索引（有描述）的文件名：扫描目录时用它们判断哪些文件不必再处理。"""
+        rows = self._conn.execute("SELECT file_name FROM sticker WHERE description != ''").fetchall()
+        return {row[0] for row in rows}
+
+    def update_sticker(self, sticker_id: int, description: str, tags: Iterable[str]) -> None:
+        """写入一张表情的描述与标签；文件名、尺寸与登记时间不变。"""
+        self._conn.execute(
+            "UPDATE sticker SET description = ?, tags = ? WHERE id = ?",
+            (description, json.dumps(list(tags), ensure_ascii=False), sticker_id),
+        )
+        self._conn.commit()
+
+    def delete_sticker(self, sticker_id: int) -> bool:
+        """删除一条表情记录；编号不存在时什么也不做，返回 False。"""
+        cur = self._conn.execute("DELETE FROM sticker WHERE id = ?", (sticker_id,))
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def prune_stickers(self, present: Iterable[str]) -> int:
+        """删除文件已经不在目录里的表情记录（present 是目录里现有的文件名），返回删除的条数。
+
+        文件被删后记录若还留着，模型仍会在清单里看到这张表情，发送时却找不到文件。
+        """
+        present = set(present)
+        if present:
+            cur = self._conn.execute(
+                f"DELETE FROM sticker WHERE file_name NOT IN ({', '.join('?' for _ in present)})", tuple(present))
+        else:
+            # 目录里一个文件都没有：SQL 的 NOT IN () 不合法，直接清空
+            cur = self._conn.execute("DELETE FROM sticker")
+        self._conn.commit()
+        return cur.rowcount
+
+    @staticmethod
+    def _sticker_row(row: sqlite3.Row) -> dict:
+        """把一行记录转成字典，标签从 JSON 文本还原成列表。"""
+        data = dict(row)
+        data["tags"] = json.loads(data["tags"] or "[]")
+        return data
 
     def prune(self, chat_days: int, hit_days: int, qa_days: int, now: float) -> None:
         """删除超过各自保留期的群聊样本、关键词命中与问答记录；保留天数为 0 表示全部删除。"""

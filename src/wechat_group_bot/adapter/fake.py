@@ -9,6 +9,11 @@ class FakeAdapter:
         self._messages: dict[str, list[NewMessage]] = {}
         self.sent: list[tuple[str, str]] = []
         self.send_should_fail = False
+        # 发送的图片 (群 ID, 路径)，与文字的 sent 分开记录；image_send_should_fail 让图片发送一律失败
+        self.sent_images: list[tuple[str, str]] = []
+        self.image_send_should_fail = False
+        # capture_sticker 返回的预设路径；None 表示截不到表情包
+        self.captured_sticker: str | None = None
         # 成功发送达到这个次数后，之后的发送一律失败（None 表示不限制）；用于模拟分段回复发到一半失败
         self.fail_after_sends: int | None = None
         # 媒体消息对应的本地文件 {(群 ID, sort_seq): 路径}；没有登记的消息视为下载不到
@@ -38,6 +43,15 @@ class FakeAdapter:
             return SendResult(False, "模拟发送失败")
         self._ok_sends += 1
         return SendResult(True)
+
+    def send_image(self, group_id, path):
+        self.sent_images.append((group_id, path))
+        if self.image_send_should_fail:
+            return SendResult(False, "模拟图片发送失败")
+        return SendResult(True)
+
+    def capture_sticker(self, group_id, deadline=None):
+        return self.captured_sticker
 
     def download_image(self, msg):
         return self.attachments.get((msg.group_id, msg.sort_seq))

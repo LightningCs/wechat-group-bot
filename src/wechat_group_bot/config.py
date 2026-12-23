@@ -19,16 +19,22 @@ DEFAULT_LLM_BASE_URL = "http://127.0.0.1:3425/v1"
 DEFAULT_EVOLVE_CRON = "0 * * * *"
 DEFAULT_MEDIA_DIR = "data/media"
 DEFAULT_WELCOME_COOLDOWN_MINUTES = 10
+DEFAULT_MENTION_FOLLOWUP_SECONDS = 15
 DEFAULT_WELCOME_INSTRUCTION = "简短友好，一两句话，介绍自己能帮忙做什么"
-DEFAULT_CHATTER_INTERVAL_MINUTES = 5
-DEFAULT_CHATTER_MESSAGES_PER_BURST = 2
-# 一次主动发言的条数上限：再多就成了刷屏，也会更快耗尽每小时的活跃额度
-MAX_CHATTER_MESSAGES_PER_BURST = 3
-DEFAULT_CHATTER_BURST_GAP_SECONDS = 8
 DEFAULT_CHATTER_LISTEN_SECONDS = 60
-DEFAULT_CHATTER_MAX_REPLIES_PER_WINDOW = 3
-DEFAULT_CHATTER_MAX_PER_HOUR = 6
-DEFAULT_CHATTER_INSTRUCTION = "贴合群里最近聊的话题，简短自然，不要刷屏，不点名、不使用 @"
+DEFAULT_CHATTER_REPLY_GAP_SECONDS = 8
+# 群聊回复模式（对应 AstrBot 插件的 group_reply_mode）：
+# window = 只在被 @/前缀提问、关键词命中、对话窗口内回复；all = 白名单群里每条群成员消息都回复
+GROUP_REPLY_MODE_WINDOW = "window"
+GROUP_REPLY_MODE_ALL = "all"
+DEFAULT_GROUP_REPLY_MODE = GROUP_REPLY_MODE_WINDOW
+DEFAULT_STICKERS_DIR = "data/stickers"
+DEFAULT_STICKERS_SCAN_INTERVAL_MINUTES = 10
+# 单次扫描最多用多少秒为新文件建立索引：看图模型逐张描述很慢，一次扫描不能长时间拖住主循环
+DEFAULT_STICKERS_SCAN_BUDGET_SECONDS = 20
+# 交给模型的清单最多列这么多张表情：清单越长，提示词越长，模型也越难挑
+DEFAULT_STICKERS_MAX_CANDIDATES = 60
+DEFAULT_STICKERS_MAX_PER_REPLY = 1
 
 
 class ConfigError(ValueError):
@@ -66,6 +72,7 @@ class Config:
     context_messages: int
     anonymize_context: bool
     max_question_age_minutes: int
+    mention_followup_seconds: int
     max_reply_chars: int
     attachment_lookback_messages: int
     attachment_max_age_minutes: int
@@ -74,13 +81,16 @@ class Config:
     welcome_cooldown_minutes: int
     welcome_instruction: str
     chatter_enabled: bool
-    chatter_interval_minutes: int
-    chatter_messages_per_burst: int
-    chatter_burst_gap_seconds: int
     chatter_listen_seconds: int
-    chatter_max_replies_per_window: int
-    chatter_max_per_hour: int
-    chatter_instruction: str
+    chatter_reply_gap_seconds: int
+    group_reply_mode: str
+    stickers_enabled: bool
+    stickers_dir: str
+    stickers_scan_interval_minutes: int
+    stickers_scan_budget_seconds: int
+    stickers_max_candidates: int
+    stickers_max_per_reply: int
+    stickers_recognize_received: bool
     groups: tuple[str, ...]
     keywords: tuple[KeywordRule, ...]
     llm_base_url: str
@@ -178,7 +188,7 @@ def _parse_non_negative_int(raw: Any, field: str) -> int:
 def _parse_positive_int(raw: Any, field: str, maximum: int | None = None) -> int:
     """取一个正整数配置项，可选用 maximum 限定上限。
 
-    这些值是间隔、时长或条数，0 与负数都没有意义：例如主动发言的间隔为 0 时，每一轮轮询都会重新尝试发言。
+    这些值是间隔、时长或条数，0 与负数都没有意义：例如对话窗口时长为 0 时窗口刚打开就结束了。
     """
     value = _parse_non_negative_int(raw, field)
     if value < 1:
@@ -240,32 +250,19 @@ def _load_welcome(raw: Any) -> tuple[bool, int, str]:
 
 
 def _load_chatter(raw: Any) -> dict[str, Any]:
-    """chatter 段：主动活跃模式的开关、节奏、数量上限与发言要求。
+    """chatter 段：对话窗口的开关、时长，以及窗口内两条回复之间的等待。
 
     返回的字典以 Config 的同名字段为键，构造 Config 时直接展开。
     """
     section = ("chatter",)
     return {
         "chatter_enabled": _parse_bool(_get_opt(raw, (*section, "enabled"), True), "chatter.enabled"),
-        "chatter_interval_minutes": _parse_positive_int(
-            _get_opt(raw, (*section, "interval_minutes"), DEFAULT_CHATTER_INTERVAL_MINUTES),
-            "chatter.interval_minutes"),
-        "chatter_messages_per_burst": _parse_positive_int(
-            _get_opt(raw, (*section, "messages_per_burst"), DEFAULT_CHATTER_MESSAGES_PER_BURST),
-            "chatter.messages_per_burst", maximum=MAX_CHATTER_MESSAGES_PER_BURST),
-        "chatter_burst_gap_seconds": _parse_non_negative_int(
-            _get_opt(raw, (*section, "burst_gap_seconds"), DEFAULT_CHATTER_BURST_GAP_SECONDS),
-            "chatter.burst_gap_seconds"),
         "chatter_listen_seconds": _parse_positive_int(
             _get_opt(raw, (*section, "listen_seconds"), DEFAULT_CHATTER_LISTEN_SECONDS),
             "chatter.listen_seconds"),
-        "chatter_max_replies_per_window": _parse_positive_int(
-            _get_opt(raw, (*section, "max_replies_per_window"), DEFAULT_CHATTER_MAX_REPLIES_PER_WINDOW),
-            "chatter.max_replies_per_window"),
-        "chatter_max_per_hour": _parse_positive_int(
-            _get_opt(raw, (*section, "max_per_hour"), DEFAULT_CHATTER_MAX_PER_HOUR), "chatter.max_per_hour"),
-        "chatter_instruction": _parse_instruction(
-            _get_opt(raw, (*section, "instruction"), DEFAULT_CHATTER_INSTRUCTION), "chatter.instruction"),
+        "chatter_reply_gap_seconds": _parse_non_negative_int(
+            _get_opt(raw, (*section, "reply_gap_seconds"), DEFAULT_CHATTER_REPLY_GAP_SECONDS),
+            "chatter.reply_gap_seconds"),
     }
 
 
@@ -278,6 +275,37 @@ def _parse_quiet_hours(text: str) -> tuple[int, int]:
     if start == end:
         raise ConfigError("limit.quiet_hours: 起止时间不能相同")
     return start, end
+
+
+def _load_stickers(raw: Any) -> dict[str, Any]:
+    """stickers 段：表情包库的开关、目录、扫描间隔与单次扫描的时间预算，以及清单与发送数量的上限。
+
+    返回的字典以 Config 的同名字段为键，构造 Config 时直接展开。
+    """
+    section = ("stickers",)
+    directory = _get_opt(raw, (*section, "dir"), DEFAULT_STICKERS_DIR)
+    if not isinstance(directory, str) or not directory.strip():
+        # 目录留空时扫描会落到当前目录，把程序自己的文件都当成表情图片去尝试
+        raise ConfigError(f"stickers.dir: 应为非空的目录路径，实际为 {directory!r}")
+    return {
+        "stickers_enabled": _parse_bool(_get_opt(raw, (*section, "enabled"), True), "stickers.enabled"),
+        "stickers_dir": directory.strip(),
+        "stickers_scan_interval_minutes": _parse_positive_int(
+            _get_opt(raw, (*section, "scan_interval_minutes"), DEFAULT_STICKERS_SCAN_INTERVAL_MINUTES),
+            "stickers.scan_interval_minutes"),
+        "stickers_scan_budget_seconds": _parse_positive_int(
+            _get_opt(raw, (*section, "scan_budget_seconds"), DEFAULT_STICKERS_SCAN_BUDGET_SECONDS),
+            "stickers.scan_budget_seconds"),
+        "stickers_max_candidates": _parse_positive_int(
+            _get_opt(raw, (*section, "max_candidates"), DEFAULT_STICKERS_MAX_CANDIDATES),
+            "stickers.max_candidates"),
+        "stickers_max_per_reply": _parse_positive_int(
+            _get_opt(raw, (*section, "max_per_reply"), DEFAULT_STICKERS_MAX_PER_REPLY),
+            "stickers.max_per_reply"),
+        # 识别收到的表情包要操作微信窗口截图，是实验性功能：默认关闭
+        "stickers_recognize_received": _parse_bool(
+            _get_opt(raw, (*section, "recognize_received"), False), "stickers.recognize_received"),
+    }
 
 
 def _load_rules(raw: Any) -> tuple[KeywordRule, ...]:
@@ -355,6 +383,11 @@ def load_config(path: str | Path) -> Config:
         raise ConfigError("storage.media_dir: 不能为空")
     welcome_enabled, welcome_cooldown, welcome_instruction = _load_welcome(raw)
     chatter = _load_chatter(raw)
+    stickers = _load_stickers(raw)
+    group_reply_mode = _get_opt(raw, ("group_reply_mode",), DEFAULT_GROUP_REPLY_MODE)
+    group_reply_mode = DEFAULT_GROUP_REPLY_MODE if group_reply_mode is None else str(group_reply_mode).strip()
+    if group_reply_mode not in (GROUP_REPLY_MODE_WINDOW, GROUP_REPLY_MODE_ALL):
+        raise ConfigError("group_reply_mode: 只能是 window 或 all")
     return Config(
         nickname=nickname,
         account=account,
@@ -364,6 +397,11 @@ def load_config(path: str | Path) -> Config:
         context_messages=int(_get_opt(raw, ("qa", "context_messages"), 10)),
         anonymize_context=bool(_get_opt(raw, ("qa", "anonymize_context"), False)),
         max_question_age_minutes=int(_get_opt(raw, ("qa", "max_question_age_minutes"), 10)),
+        # 只 @ 没说话后等待同一发送者补充问题的最长秒数：0 表示不等待，立即按「只 @ 没说话」回答；
+        # 负数会让截止时间落到触发之前，带小数的值若放行会被悄悄截断
+        mention_followup_seconds=_parse_non_negative_int(
+            _get_opt(raw, ("qa", "mention_followup_seconds"), DEFAULT_MENTION_FOLLOWUP_SECONDS),
+            "qa.mention_followup_seconds"),
         # 回复长度的上限为 0 时每条回复都会被截成空串，负数会让切片丢掉末尾几个字：必须是正整数
         max_reply_chars=_parse_positive_int(
             _get_opt(raw, ("qa", "max_reply_chars"), 800), "qa.max_reply_chars"),
@@ -391,14 +429,17 @@ def load_config(path: str | Path) -> Config:
         min_interval_seconds=(lo, hi),
         quiet_start_minute=start,
         quiet_end_minute=end,
-        poll_interval_seconds=int(_get_opt(raw, ("poll", "interval_seconds"), 3)),
+        # 新消息由后台监听线程发现，它只读取微信数据库、开销小：默认每秒检查一次
+        poll_interval_seconds=int(_get_opt(raw, ("poll", "interval_seconds"), 1)),
         poll_batch_size=int(_get_opt(raw, ("poll", "batch_size"), 30)),
         storage_path=str(_get_opt(raw, ("storage", "path"), "data/bot.db")),
         media_dir=media_dir,
         welcome_enabled=welcome_enabled,
         welcome_cooldown_minutes=welcome_cooldown,
         welcome_instruction=welcome_instruction,
+        group_reply_mode=group_reply_mode,
         **chatter,
+        **stickers,
         chat_sample_retention_days=int(_get_opt(raw, ("storage", "chat_sample_retention_days"), 30)),
         keyword_hit_retention_days=int(_get_opt(raw, ("storage", "keyword_hit_retention_days"), 30)),
         qa_retention_days=_parse_non_negative_int(

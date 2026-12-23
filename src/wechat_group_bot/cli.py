@@ -1,4 +1,4 @@
-"""命令行入口：run / check / groups list / style list|show|rollback|evolve。"""
+"""命令行入口：run / check / groups list / style list|show|rollback|evolve / stickers list|add|remove。"""
 from __future__ import annotations
 
 import argparse
@@ -12,6 +12,7 @@ from wechat_group_bot.agent.chatter import ChatterService
 from wechat_group_bot.agent.evolve import Evolver
 from wechat_group_bot.agent.llm_client import LLMClient
 from wechat_group_bot.agent.qa import AnswerService
+from wechat_group_bot.agent.stickers import StickerLibrary
 from wechat_group_bot.agent.welcome import WelcomeService
 from wechat_group_bot.adapter.wechatauto_replica import (
     WechatautoReplicaAdapter,
@@ -21,6 +22,7 @@ from wechat_group_bot.config import ConfigError, load_config
 from wechat_group_bot.core.ratelimit import RateLimiter
 from wechat_group_bot.runner import Runner
 from wechat_group_bot.storage.db import Database
+from wechat_group_bot.utils.desktop import desktop_ready
 
 log = logging.getLogger("wechat_group_bot.cli")
 
@@ -56,8 +58,10 @@ def _open_db(cfg) -> Database:
 
 
 def _adapter_for(cfg) -> WechatautoReplicaAdapter:
-    # 配置了 bot.account 就只读写该账号的数据目录；留空时交给库自动识别
-    return WechatautoReplicaAdapter(account=cfg.account or None, media_dir=cfg.media_dir)
+    # 配置了 bot.account 就只读写该账号的数据目录；留空时交给库自动识别。
+    # 识别收到的表情包（实验性）要操作微信窗口截图，由 stickers.recognize_received 决定是否开启
+    return WechatautoReplicaAdapter(account=cfg.account or None, media_dir=cfg.media_dir,
+                                    recognize_received=cfg.stickers_recognize_received)
 
 
 def _llm_for(cfg) -> LLMClient:
@@ -78,16 +82,22 @@ def cmd_run(args) -> int:
     db = _open_db(cfg)
     llm = _llm_for(cfg)
     limiter = RateLimiter(cfg)
-    qa = AnswerService(db, adapter, llm, cfg, limiter)
+    # 表情包库由问答与对话窗口服务共用（同一份索引与清单）；主循环靠它定期扫描表情包目录
+    stickers = StickerLibrary(db, llm, cfg)
+    # 发送前检查桌面是否可用（未熄屏、未锁屏）：不可用时等桌面恢复后再发，而不是当成发送失败丢掉回复
+    qa = AnswerService(db, adapter, llm, cfg, limiter, stickers=stickers, desktop_ready=desktop_ready)
     evolver = Evolver(db, llm, cfg)
-    welcome = WelcomeService(db, adapter, llm, cfg, limiter)
-    # 活跃服务自带独立的限流器（每小时上限取 chatter.max_per_hour）：主动发言不占用问答的发送额度
-    chatter = ChatterService(db, adapter, llm, cfg)
+    welcome = WelcomeService(db, adapter, llm, cfg, limiter, desktop_ready=desktop_ready)
+    # 对话窗口内的回复计入问答的每小时额度，传入问答与欢迎语共用的那个限流器
+    chatter = ChatterService(db, adapter, llm, cfg, stickers=stickers, reply_limiter=limiter,
+                             desktop_ready=desktop_ready)
     try:
         # 限流器与 AnswerService、WelcomeService 共用同一个实例：启动时恢复的限流计数才会作用到实际发送上，
         # 欢迎语也才会和问答共用每分钟、每小时的发送额度
-        Runner(cfg, db, adapter, qa, evolver, limiter, welcome=welcome, chatter=chatter).run_forever()
+        Runner(cfg, db, adapter, qa, evolver, limiter, welcome=welcome, chatter=chatter,
+               stickers=stickers).run_forever()
     except KeyboardInterrupt:
+        # run_forever 收到 Ctrl+C 后已经先停止了监听线程；监听线程不访问数据库，所以这里关闭数据库是安全的
         log.info("[cli] stopped")
     finally:
         db.close()
@@ -98,8 +108,16 @@ def cmd_check(args) -> int:
     cfg = load_config(args.config)
     adapter = _adapter_for(cfg)
     llm = _llm_for(cfg)
-    results = [("微信数据库", *adapter.check()), ("模型网关", *llm.check())]
-    for name, ok, detail in results:
+    # 视觉探测实际发一张测试图片给视觉模型：网关正常、模型却看不了图的情况，要到带图提问时才会暴露
+    checks = [("微信数据库", adapter.check), ("模型网关", llm.check), ("视觉模型", llm.check_vision)]
+    results = []
+    for name, check in checks:
+        try:
+            ok, detail = check()
+        except Exception as exc:
+            # 某一项检查自己出了错也不能让后面的检查结果看不到：记为失败，带着原因继续
+            ok, detail = False, f"{type(exc).__name__}: {exc}"
+        results.append((name, ok, detail))
         print(f"[{'通过' if ok else '失败'}] {name}：{detail}")
     if not cfg.llm_vision_model:
         # 没有单独配置视觉模型时，带图片的请求会发给 llm.model；它若不支持图片输入，带图的提问只能退回纯文字回答。
@@ -166,6 +184,53 @@ def cmd_style(args) -> int:
     return 0
 
 
+def cmd_stickers(args) -> int:
+    """表情包库管理：列出库中的表情、把图片复制进库并建立索引、按编号删除。"""
+    cfg = load_config(args.config)
+    db = _open_db(cfg)
+    try:
+        if args.action == "list":
+            rows = db.list_stickers()
+            if not rows:
+                print(f"表情包库是空的（目录 {cfg.stickers_dir}）：把 GIF、PNG 等图片放进这个目录，"
+                      "程序会在下一次扫描时建立索引；也可以用 stickers add <图片路径...> 添加。")
+            for row in rows:
+                # 描述为空表示这张图还没得到描述（看图模型调用失败或返回的内容不合法），下次扫描会重试
+                description = (f"{row['description']}（{'、'.join(row['tags'])}）" if row["description"]
+                               else "（等待建立索引）")
+                # 尺寸与是否动图取自索引（扫描时从图片本身读出），方便核对库里的图片是否正常
+                size = f"{row['width']}×{row['height']}" + (" 动图" if row["is_animated"] else "")
+                print(f"{row['id']:>4}  {description}  {row['file_name']}  {size}")
+        elif args.action == "add":
+            copied, indexed = StickerLibrary(db, _llm_for(cfg), cfg).add(args.paths, time.time())
+            print(f"已复制 {len(copied)} 个文件到 {cfg.stickers_dir}，其中 {indexed} 个已建立索引。")
+            skipped = [Path(path).name for path in args.paths if Path(path).name not in copied]
+            if skipped:
+                # 每个被跳过的文件及原因记录在日志里（add_unsupported_format / add_name_conflict / add_copy_failed）
+                print(f"跳过 {len(skipped)} 个：{', '.join(skipped)}"
+                      "（不是支持的图片格式、库里已有同名文件，或文件无法读取）")
+        elif args.action == "remove":
+            row = db.get_sticker(args.sticker_id)
+            if row is None:
+                print(f"没有编号 {args.sticker_id}")
+                return 1
+            # 先删图片文件、再删索引记录：文件删不掉时记录也要保留，否则文件还在目录里，
+            # 下一次扫描又会把它加回库里，用户会以为删除没有生效
+            try:
+                (Path(cfg.stickers_dir) / row["file_name"]).unlink(missing_ok=True)
+            except OSError as exc:
+                log.error("[cli] sticker_file_not_removed sticker_id=%s file=%s error=%s: %s",
+                          row["id"], row["file_name"], type(exc).__name__, exc)
+                print(f"图片文件 {row['file_name']} 未能删除，编号 {row['id']} 没有删除："
+                      "请先关闭正在使用这个文件的程序，再重试。")
+                return 1
+            db.delete_sticker(row["id"])
+            print(f"已删除编号 {row['id']}（{row['file_name']}）")
+    finally:
+        db.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="wechat_group_bot", description="微信群智能体")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -187,11 +252,20 @@ def main(argv: list[str] | None = None) -> int:
     rollback.add_argument("--to", type=int, required=True)
     evolve = style_sub.add_parser("evolve", help="登记一次手动进化", parents=[common])
     evolve.add_argument("--now", action="store_true", required=True)
+    stickers = sub.add_parser("stickers", help="表情包库管理")
+    sticker_sub = stickers.add_subparsers(dest="action", required=True)
+    sticker_sub.add_parser("list", help="列出库中的表情与描述", parents=[common])
+    sticker_add = sticker_sub.add_parser("add", help="把图片复制进表情包库并立即建立索引", parents=[common])
+    sticker_add.add_argument("paths", nargs="+", metavar="图片路径")
+    sticker_remove = sticker_sub.add_parser("remove", help="删除一个表情（同时删除目录里的图片文件）",
+                                            parents=[common])
+    sticker_remove.add_argument("sticker_id", type=int, metavar="编号")
 
     run.set_defaults(func=cmd_run)
     check.set_defaults(func=cmd_check)
     groups.set_defaults(func=cmd_groups, action="list")
     style.set_defaults(func=cmd_style)
+    stickers.set_defaults(func=cmd_stickers)
 
     args = parser.parse_args(argv)
     try:

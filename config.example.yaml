@@ -9,6 +9,9 @@ qa:
   context_messages: 10
   anonymize_context: false
   max_question_age_minutes: 10
+  # 只 @ 了智能体、没带问题文本时，等待同一人补充问题的秒数：补充的那句话当作问题回答；
+  # 到期仍没补充，也会针对这次 @ 回应一句。设为 0 表示不等待、立即回应
+  mention_followup_seconds: 15
   max_reply_chars: 800
   # 提问附带附件：在提问之前的最近 attachment_lookback_messages 条消息里，查找距提问不超过
   # attachment_max_age_minutes 分钟的图片与文件，各取最近的一个，随问题一起交给模型
@@ -19,23 +22,39 @@ qa:
 # 发消息时程序按群名打开微信会话：群名由群 ID 从微信的群列表里查出（即 `groups list` 显示的群名），
 # 查不到群名时才退回用群 ID；所以这里只填群 ID，不需要填群名
 groups: ["12345@chatroom"]
+# 群聊回复模式（对应 AstrBot WeChat Native 插件的 group_reply_mode）：
+#   window —— 默认。只回复被 @ 或带前缀的提问、命中关键词的消息，以及对话窗口内的消息（见 chatter 段）
+#   all    —— 白名单群里每条群成员消息都直接回复，不需要 @，不看对话窗口。
+#             群成员直接发的图片会附带图片回复；直接发的表情包只在 stickers.recognize_received 开启时回复；直接发的文件仍只作上下文。
+#             回复照常计入 limit 的每小时额度、受免打扰与 10 分钟时效约束
+group_reply_mode: "window"
 keywords: []                   # 规则格式见设计文档第 10 节
 # 新成员欢迎：群里出现入群通知（被邀请加入、扫码加入）时，由模型按人设生成一两句欢迎语；欢迎语一律不点名、不使用 @
 welcome:
   enabled: true
   cooldown_minutes: 10         # 同一个群两次欢迎之间的最小间隔（分钟）；0 表示不设冷却，仍受限流约束
   instruction: "简短友好，一两句话，介绍自己能帮忙做什么"   # 对欢迎语的额外要求，不能留空
-# 主动活跃模式：群里有人在聊天时，智能体每隔一段时间主动发几句话；发完后的一段时间内，群成员的消息不需要 @ 也会得到回复。
-# 主动发言会提高账号被微信风控的可能性；群越冷清，主动发言越显得突兀，建议只在较活跃的群开启。
+# 对话窗口：被 @ 的提问得到回答、或关键词回复发出之后，这个群进入 listen_seconds 秒的对话窗口；
+# 窗口内群成员的每条文字消息都会得到回复（不需要 @），每条回复都把窗口续期 listen_seconds 秒，没有回复条数上限；
+# 静默满 listen_seconds 秒窗口才结束。群里没人 @ 也不在窗口内时，智能体不会主动插话。
 chatter:
+  enabled: true                 # 对话窗口开关；设为 false 后只响应 @ 提问、前缀提问与关键词规则
+  listen_seconds: 60            # 对话窗口时长（秒）：窗口内每回复一条都从该条回复发出后重新计时
+  reply_gap_seconds: 8          # 窗口内两条回复之间的等待（秒）；0 表示不等待
+                                # （窗口内回复计入问答额度 limit.per_group_hourly，不受每分钟上限约束）
+# 表情包：把 GIF、PNG 等图片放进下面的目录，程序定期扫描并用看图模型为每张图生成一句描述，
+# 回复时由模型从这些表情里挑选合适的，随回复一起发到群里（以图片消息发送）。库是空的时候，行为与没有此功能时一致。
+stickers:
   enabled: true
-  interval_minutes: 5           # 同一个群两次主动发言之间的最小间隔（分钟）；间隔到了但群里没有新消息时不发言
-  messages_per_burst: 2         # 每次主动发送的消息条数，范围 1–3
-  burst_gap_seconds: 8          # 同一次主动发送中，相邻两条消息之间的间隔（秒）
-  listen_seconds: 60            # 对话窗口时长（秒）：主动发言后这段时间内，群成员的每条文字消息都会得到回复
-  max_replies_per_window: 3     # 一个对话窗口内最多回复的条数
-  max_per_hour: 6               # 每个群每小时主动发言与窗口内回复合计的上限；独立于 limit.per_group_hourly，不占用问答的额度
-  instruction: "贴合群里最近聊的话题，简短自然，不要刷屏，不点名、不使用 @"   # 对主动发言的额外要求，不能留空
+  dir: "data/stickers"          # 表情包目录；需要支持看图的模型（llm.vision_model 或 llm.model）
+  scan_interval_minutes: 10      # 扫描目录、为新文件建立索引的间隔（分钟）；程序启动时也会扫描一次
+  scan_budget_seconds: 20        # 单次扫描最多用多少秒为新文件建立索引；没处理完的文件留给下一次扫描
+  max_candidates: 60             # 最多向模型提供多少个表情供挑选
+  max_per_reply: 1               # 每条回复最多附带几张表情
+  # 识别群成员发的表情包（实验性，默认关闭）：打开后，提问之前紧挨着的表情包会被截图并随问题交给模型。
+  # 截图需要操作微信窗口，截到的是聊天窗口当前显示的最靠下一条表情消息（不一定是群里最新的那一条，也不会为找表情翻动聊天记录）；
+  # 截不到时照常只回答文字
+  recognize_received: false
 llm:
   base_url: "http://127.0.0.1:3425/v1"
   model: "auto/deepseek-v4.1-flash-1214"
@@ -62,6 +81,12 @@ limit:
   per_group_per_minute: 1
   min_interval_seconds: [20, 60]
   quiet_hours: "23:00-08:00"
+# 新消息由后台监听线程负责发现：它只读取微信数据库，每隔 interval_seconds 秒检查一次各个白名单群，
+# 发现的新消息排队交给主线程逐条处理。主线程生成回复、等待发送间隔、发送消息期间，新消息照常被发现。
+# 等待处理的消息最多积压 200 条，超出时丢弃最旧的，并在日志里记录 [listener] queue_overflow
+poll:
+  interval_seconds: 1             # 监听线程检查新消息的间隔（秒）；也是风格进化、表情包扫描等周期性检查的最小间隔
+  batch_size: 30                  # 每个群每次最多读取多少条新消息，没读完的留到下一次检查
 storage:
   path: "data/bot.db"
   media_dir: "data/media"         # 提问附带的图片、文件下载到这里

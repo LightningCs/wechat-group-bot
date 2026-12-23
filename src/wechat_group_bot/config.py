@@ -30,6 +30,11 @@ DEFAULT_CHATTER_LISTEN_SECONDS = 60
 DEFAULT_CHATTER_MAX_REPLIES_PER_WINDOW = 3
 DEFAULT_CHATTER_MAX_PER_HOUR = 6
 DEFAULT_CHATTER_INSTRUCTION = "贴合群里最近聊的话题，简短自然，不要刷屏，不点名、不使用 @"
+# 群聊回复模式（对应 AstrBot 插件的 group_reply_mode）：
+# window = 只在被 @/前缀提问、关键词命中、对话窗口内回复；all = 白名单群里每条群成员消息都回复
+GROUP_REPLY_MODE_WINDOW = "window"
+GROUP_REPLY_MODE_ALL = "all"
+DEFAULT_GROUP_REPLY_MODE = GROUP_REPLY_MODE_WINDOW
 DEFAULT_STICKERS_DIR = "data/stickers"
 DEFAULT_STICKERS_SCAN_INTERVAL_MINUTES = 10
 # 单次扫描最多用多少秒为新文件建立索引：看图模型逐张描述很慢，一次扫描不能长时间拖住主循环
@@ -90,6 +95,7 @@ class Config:
     chatter_max_replies_per_window: int
     chatter_max_per_hour: int
     chatter_instruction: str
+    group_reply_mode: str
     stickers_enabled: bool
     stickers_dir: str
     stickers_scan_interval_minutes: int
@@ -403,6 +409,10 @@ def load_config(path: str | Path) -> Config:
     welcome_enabled, welcome_cooldown, welcome_instruction = _load_welcome(raw)
     chatter = _load_chatter(raw)
     stickers = _load_stickers(raw)
+    group_reply_mode = _get_opt(raw, ("group_reply_mode",), DEFAULT_GROUP_REPLY_MODE)
+    group_reply_mode = DEFAULT_GROUP_REPLY_MODE if group_reply_mode is None else str(group_reply_mode).strip()
+    if group_reply_mode not in (GROUP_REPLY_MODE_WINDOW, GROUP_REPLY_MODE_ALL):
+        raise ConfigError("group_reply_mode: 只能是 window 或 all")
     return Config(
         nickname=nickname,
         account=account,
@@ -452,6 +462,7 @@ def load_config(path: str | Path) -> Config:
         welcome_enabled=welcome_enabled,
         welcome_cooldown_minutes=welcome_cooldown,
         welcome_instruction=welcome_instruction,
+        group_reply_mode=group_reply_mode,
         **chatter,
         **stickers,
         chat_sample_retention_days=int(_get_opt(raw, ("storage", "chat_sample_retention_days"), 30)),

@@ -25,12 +25,12 @@ from wechat_group_bot.agent.evolve import Evolver
 from wechat_group_bot.agent.qa import ANSWERED, AnswerService
 from wechat_group_bot.agent.stickers import StickerLibrary
 from wechat_group_bot.agent.welcome import WelcomeService
-from wechat_group_bot.config import Config, KeywordRule
+from wechat_group_bot.config import GROUP_REPLY_MODE_ALL, Config, KeywordRule
 from wechat_group_bot.core.dispatcher import route
 from wechat_group_bot.core.keyword import in_cooldown
 from wechat_group_bot.core.ratelimit import RateLimiter
 from wechat_group_bot.core.trigger import is_stale
-from wechat_group_bot.models import NewMessage
+from wechat_group_bot.models import IMAGE_MSG, STICKER_MSG, NewMessage
 from wechat_group_bot.storage.db import Database
 
 log = logging.getLogger("wechat_group_bot.runner")
@@ -312,16 +312,41 @@ class Runner:
         elif decision.kind == "sample":
             self._db.add_chat_sample(message.group_id, self._alias(message.sender_id),
                                      message.text, message.msg_time, now)
-            # 对话窗口内的普通消息：照常写入群聊样本（它也是群成员的新消息），然后直接回复，不需要 @。
-            # 是否在窗口内、窗口的回复条数是否用完由活跃服务按群记录；回复计入问答的每小时额度
-            # （见 ChatterService.converse）。停机期间积压的旧消息只写样本、不回复：
-            # 对话窗口可能是重启前留下的，回复一条一小时前的消息只会让人莫名其妙
-            if (self._chatter is not None and self._chatter.in_window(message.group_id, now)
+            if self._cfg.group_reply_mode == GROUP_REPLY_MODE_ALL:
+                # all 模式：白名单群里每条群成员的文本消息都直接回复，不需要 @，也不检查对话窗口与
+                # 每窗口回复条数；限流、免打扰、时效照常生效（见 _reply_as_conversation / converse）
+                self._reply_as_conversation(message, now)
+            elif (self._chatter is not None and self._chatter.in_window(message.group_id, now)
                     and not is_stale(message, now, self._cfg.max_question_age_minutes)
                     and self._chatter.window_replies_used(message.group_id)
                     < self._cfg.chatter_max_replies_per_window):
+                # 对话窗口内的普通消息：照常写入群聊样本（它也是群成员的新消息），然后直接回复，不需要 @。
+                # 是否在窗口内、窗口的回复条数是否用完由活跃服务按群记录；回复计入问答的每小时额度
+                # （见 ChatterService.converse）。停机期间积压的旧消息只写样本、不回复：
+                # 对话窗口可能是重启前留下的，回复一条一小时前的消息只会让人莫名其妙
                 self._chatter.converse(message, self._context_for(message), now)
-        # media（图片、文件）没有对应分支：这类消息只用于问答上下文，既不回复也不写群聊样本
+        elif decision.kind == "media":
+            # all 模式：群成员直接发来的图片、表情包也像一条发言那样得到回应（直接发的文件仍只作上下文）；
+            # 表情包看不到时（未开启识别）不回复，否则只会答非所问
+            if (self._cfg.group_reply_mode == GROUP_REPLY_MODE_ALL
+                    and (message.msg_type == IMAGE_MSG
+                         or (message.msg_type == STICKER_MSG and self._cfg.stickers_recognize_received))):
+                self._reply_as_conversation(message, now)
+        # window 模式下 media（图片、文件）只用于问答上下文：既不回复也不写群聊样本
+
+    def _reply_as_conversation(self, message: NewMessage, now: float) -> None:
+        """all 模式下把一条群消息当作普通发言直接回复：不需要 @，不看对话窗口。
+
+        回复走与对话窗口相同的 converse（计入问答每小时额度、免打扰、发送前随机等待等）。
+        停机期间积压的旧消息不回复：迟到的回应已经没有意义，还会占用限流额度
+        """
+        if self._chatter is None:
+            return
+        if is_stale(message, now, self._cfg.max_question_age_minutes):
+            log.info("[runner] reply_all_stale group_id=%s sort_seq=%s",
+                     message.group_id, message.sort_seq)
+            return
+        self._chatter.converse(message, self._context_for(message), now)
 
     def _answer_question(self, message: NewMessage, question: str, now: float) -> None:
         """走问答流程回答一个问题（问题文本为空时由问答服务换成固定提示语）。
@@ -392,7 +417,8 @@ class Runner:
         这里只负责取场景——这个群最近 interval_minutes 内的群聊样本，并且只在到了发言时间后才去查，
         否则每几秒一轮的轮询都要扫一遍样本表。
         """
-        if self._chatter is None:
+        if self._chatter is None or self._cfg.group_reply_mode == GROUP_REPLY_MODE_ALL:
+            # all 模式每条消息都会回复，不再按间隔主动找话题，避免重复发言
             return
         for group_id in self._cfg.groups:
             try:

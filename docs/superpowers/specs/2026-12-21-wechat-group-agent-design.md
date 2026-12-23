@@ -321,6 +321,16 @@ class WeChatAdapter(Protocol):
 - **开关**：`chatter.enabled` 默认 `true`，设为 `false` 时恢复为只响应 @ 与关键词。
 - **风险提示**：主动发言会提高账号被微信风控的可能性，默认参数偏保守；群聊越冷清，主动发言越显得突兀，建议只在较活跃的群开启。
 
+### 17.6 群聊回复模式 group_reply_mode（2026-12-23 追加）
+
+新增顶层配置 `group_reply_mode`，取值 `window`（默认，行为与上文 17.5 完全一致）或 `all`（对应 AstrBot WeChat Native 插件的 all 模式）。
+
+- **all 模式**：白名单群里每条群成员的文本消息都直接走对话回复流程（`ChatterService.converse`），不需要 @，不检查对话窗口，也不受 `chatter.max_replies_per_window` 限制。
+- **媒体消息**：群成员直接发来的图片（`msg_type == 图片`）在 all 模式下也触发回复，图片本身作为附件交给模型；直接发来的表情包只在 `stickers.recognize_received` 为真时回复（通过截图识别）；直接发来的文件仍只作对话上下文、不回复。这两类消息没有文字，用固定的「本次提问」提示语交给模型。
+- **停用主动发言**：all 模式下不再执行 `chatter.interval_minutes` 的主动发言检查（每条消息都会回应，主动找话题会重复）。
+- **限流与时效**：all 模式的回复计入问答的每小时额度（`limit.per_group_hourly`），不受 `limit.per_group_per_minute` 约束；免打扰时段、`qa.max_question_age_minutes` 时效照常生效，停机期间积压的旧消息不回复。
+- **其余路由不变**：@ 提问与前缀触发仍走问答流程，关键词规则仍优先于普通消息回复，入群欢迎照旧。
+
 ---
 
 ## 18. 第三阶段变更：emoji 与表情包（2026-12-22 确认）

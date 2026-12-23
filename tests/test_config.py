@@ -468,3 +468,21 @@ def test_empty_or_non_text_sticker_dir_is_rejected(tmp_path, value):
     data["stickers"] = {"dir": value}
     with pytest.raises(ConfigError, match="stickers.dir"):
         load_config(_write(tmp_path, data))
+
+
+def test_group_reply_mode_defaults_to_window_and_accepts_all(tmp_path):
+    # 默认 window 保持原有行为；all 是显式开启的另一种模式；空值回落到默认
+    assert load_config(_write(tmp_path, _base())).group_reply_mode == "window"
+    data = _base()
+    data["group_reply_mode"] = "all"
+    assert load_config(_write(tmp_path, data)).group_reply_mode == "all"
+    data["group_reply_mode"] = None
+    assert load_config(_write(tmp_path, data)).group_reply_mode == "window"
+
+
+@pytest.mark.parametrize("value", ["", "ALL", "mention", "every", 1, True])
+def test_invalid_group_reply_mode_is_rejected(tmp_path, value):
+    data = _base()
+    data["group_reply_mode"] = value
+    with pytest.raises(ConfigError, match="group_reply_mode"):
+        load_config(_write(tmp_path, data))

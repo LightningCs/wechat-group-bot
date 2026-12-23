@@ -22,7 +22,7 @@ from wechat_group_bot.agent.qa import STICKER_ONLY_ANSWER, AnswerService
 from wechat_group_bot.agent.stickers import StickerLibrary
 from wechat_group_bot.config import Config
 from wechat_group_bot.core.ratelimit import RateLimiter
-from wechat_group_bot.models import NewMessage
+from wechat_group_bot.models import IMAGE_MSG, STICKER_MSG, NewMessage
 from wechat_group_bot.storage.db import Database
 from wechat_group_bot.utils.text import parse_sticker_requests, strip_leading_mentions
 
@@ -37,6 +37,10 @@ CONVERSATION_SKIPPED_QUIET = "conversation_skipped_quiet"
 CONVERSATION_SKIPPED_RATE_LIMIT = "conversation_skipped_rate_limit"
 CONVERSATION_LLM_FAILED = "conversation_llm_failed"
 CONVERSATION_SEND_FAILED = "conversation_send_failed"
+# group_reply_mode=all 时，群成员直接发来的图片、表情包没有文字：用固定提示语标出「本次提问」，
+# 让模型知道要结合这条图片/表情自然回应；问答记录里也保留一句可读的问题
+IMAGE_ONLY_QUESTION = "（对方发来一张图片，没有附文字，请结合图片自然地回应）"
+STICKER_ONLY_QUESTION = "（对方发来一个表情包，没有附文字，请结合表情自然地回应）"
 
 # 写入 qa_log.question 的固定说明文字：主动发言不是谁的提问
 LOGGED_QUESTION = "主动活跃"
@@ -282,10 +286,13 @@ class ChatterService:
         但不受问答的每分钟上限约束：一个窗口内可以连续回复几条，条数由 chatter.max_replies_per_window 限制；
         发送前的等待仍取 chatter.burst_gap_seconds。
         """
+        question = msg.text or (
+            IMAGE_ONLY_QUESTION if msg.msg_type == IMAGE_MSG else
+            STICKER_ONLY_QUESTION if msg.msg_type == STICKER_MSG else "")
         allowed, reason = self._reply_limiter.check(msg.group_id, now, per_minute=False)
         if not allowed:
             status = CONVERSATION_SKIPPED_QUIET if reason == "quiet" else CONVERSATION_SKIPPED_RATE_LIMIT
-            return self._record_conversation(msg, "", 0, status)
+            return self._record_conversation(msg, "", 0, status, question=question)
         version = self._db.active_style_version()
         # 表情清单在这条回复里只取一次：系统提示词和回复的解析都要用它
         catalog = self._sender.sticker_catalog()
@@ -294,12 +301,12 @@ class ChatterService:
         messages = build_context_messages(context, self._cfg.anonymize_context)
         # 窗口内的消息同样可能附带图片、文件，或紧挨着一条表情包、引用了一条表情包：
         # 与问答共用同一套附件准备（下载/解析/截图），否则用户刚发完表情包再说话，智能体看不到它
-        messages.append({"role": "user", "content": self._reply_sender.question_content(msg, msg.text, context)})
+        messages.append({"role": "user", "content": self._reply_sender.question_content(msg, question, context)})
         reply = self._reply_sender.generate_reply(system_prompt, messages, msg)
         if reply is None:
             log.error("[chatter] conversation_llm_failed group_id=%s sort_seq=%s error=%s",
                       msg.group_id, msg.sort_seq, "模型未返回回答（详见 [qa] 日志）")
-            return self._record_conversation(msg, "", version, CONVERSATION_LLM_FAILED)
+            return self._record_conversation(msg, "", version, CONVERSATION_LLM_FAILED, question=question)
         # 对话窗口内的回复不 @ 任何人：即使打开了 qa.mention_asker（它只用于问答），或模型顺着上下文在开头 @ 了人，
         # 发出去之前也去掉。回复里单独成行的表情请求（[表情: 编号]）在文字发出后再发；
         # 去掉之后既没有文字、也没有表情请求的回复，按模型没有给出回复处理
@@ -307,7 +314,7 @@ class ChatterService:
         text, sticker_ids = self._sender.split_stickers(reply, catalog)
         if not text and not sticker_ids:
             log.error("[chatter] conversation_llm_empty_reply group_id=%s sort_seq=%s", msg.group_id, msg.sort_seq)
-            return self._record_conversation(msg, "", version, CONVERSATION_LLM_FAILED)
+            return self._record_conversation(msg, "", version, CONVERSATION_LLM_FAILED, question=question)
 
         text = text[: self._cfg.max_reply_chars]
         # 只发表情的回复在问答记录里用占位符代替空回答（与问答一致，见 STICKER_ONLY_ANSWER）
@@ -317,12 +324,12 @@ class ChatterService:
         if send_status != "sent":
             # 发送前复查到免打扰时段：这一条没有发出去，属于跳过而不是故障
             status = CONVERSATION_SKIPPED_QUIET if send_status == "quiet" else CONVERSATION_SEND_FAILED
-            return self._record_conversation(msg, recorded, version, status)
+            return self._record_conversation(msg, recorded, version, status, question=question)
         self._db.set_setting(_setting_key("window_replies", msg.group_id),
                              str(self.window_replies_used(msg.group_id) + 1))
         # 窗口随最后一条回复续期：聊得下去就一直保持开启，静默满 listen_seconds 秒才结束
         self._extend_window(msg.group_id, self._clock())
-        return self._record_conversation(msg, recorded, version, CONVERSATION_ANSWERED)
+        return self._record_conversation(msg, recorded, version, CONVERSATION_ANSWERED, question=question)
 
     # ---- 限流状态恢复 ----
     def restore(self, now: float) -> None:
@@ -376,8 +383,10 @@ class ChatterService:
         self._db.add_qa(group_id, "", LOGGED_QUESTION, answer, version, status, self._clock())
         log.info("[chatter] group_id=%s status=%s style_version=%s", group_id, status, version)
 
-    def _record_conversation(self, msg: NewMessage, answer: str, version: int, status: str) -> str:
-        self._db.add_qa(msg.group_id, msg.sender_name, msg.text, answer, version, status, self._clock())
+    def _record_conversation(self, msg: NewMessage, answer: str, version: int, status: str,
+                             question: str | None = None) -> str:
+        self._db.add_qa(msg.group_id, msg.sender_name, msg.text if question is None else question,
+                        answer, version, status, self._clock())
         log.info("[chatter] group_id=%s sort_seq=%s status=%s style_version=%s",
                  msg.group_id, msg.sort_seq, status, version)
         return status

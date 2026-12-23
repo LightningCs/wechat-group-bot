@@ -224,6 +224,12 @@ class AnswerService:
         """
         image_msg, file_msg, sticker_msg = _nearest_attachments(
             msg, context, self._cfg.attachment_lookback_messages, self._cfg.attachment_max_age_minutes)
+        # all 模式下直接发来的图片、表情包：它们本身就是这条消息（上下文里找的是之前发的附件），
+        # 直接把消息自己当作附件；否则「对方只发了一张图」时会把这张图漏掉
+        if msg.msg_type == IMAGE_MSG:
+            image_msg = msg
+        elif msg.msg_type == STICKER_MSG:
+            sticker_msg = msg
         # 提问本身就是「引用某条表情包问一句」时，被引用的表情包就在当前聊天窗口里，即使它已经不在上下文范围里也去截图
         if sticker_msg is None and _is_sticker_reference(msg):
             sticker_msg = msg

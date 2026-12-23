@@ -9,7 +9,7 @@ import pytest
 
 from tests.helpers import TEST_NOW, FakeLLM, index_stickers, msg, png_bytes, write_config
 from wechat_group_bot.adapter.fake import FakeAdapter
-from wechat_group_bot.agent.chatter import ChatterService
+from wechat_group_bot.agent.chatter import IMAGE_ONLY_QUESTION, STICKER_ONLY_QUESTION, ChatterService
 from wechat_group_bot.agent.evolve import Evolver
 from wechat_group_bot.agent.qa import EMPTY_QUESTION_TEXT, AnswerService
 from wechat_group_bot.agent.stickers import StickerLibrary
@@ -1184,3 +1184,114 @@ def test_merged_followup_is_not_answered_when_stale(tmp_path, db):
     assert env.runner.tick() == 1
     assert env.adapter.sent == [] and env.llm.calls == []
     assert _qa_questions(db) == [("很久以前提的问题", "skipped_stale")]
+
+
+# ---- group_reply_mode = all：白名单群里每条群成员消息都直接回复 ----
+
+def test_all_mode_replies_to_every_group_message_without_mention(tmp_path, db):
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("回复一", "回复二"),
+                   group_reply_mode="all")
+    env.runner.startup()
+    env.adapter.add(msg("今天吃啥", seq=1))
+    assert env.runner.tick() == 1
+    env.adapter.add(msg("楼下那家", seq=2))
+    assert env.runner.tick() == 1
+    # 两条都没有 @、也没命中关键词、更没有对话窗口：all 模式下照样逐条回复
+    assert env.adapter.sent == [("1@chatroom", "回复一"), ("1@chatroom", "回复二")]
+    assert _statuses(db) == ["conversation_answered", "conversation_answered"]
+    assert len(env.llm.calls) == 2
+    assert db.count_chat_samples_since(0) == 2
+
+
+def test_all_mode_does_not_use_conversation_window_limit(tmp_path, db):
+    # window 模式下每窗口最多回复 chatter.max_replies_per_window 条；all 模式下这个限制不适用
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("一", "二", "三"),
+                   group_reply_mode="all", chatter={"max_replies_per_window": 1})
+    env.runner.startup()
+    for i in range(3):
+        env.adapter.add(msg(f"消息{i}", seq=i + 1))
+        assert env.runner.tick() == 1
+    assert len(env.adapter.sent) == 3
+
+
+def test_all_mode_skips_stale_messages_but_still_records_them(tmp_path, db):
+    # 停机期间积压的旧消息不回复，但仍照常写进群聊样本
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("不应被用到"), group_reply_mode="all")
+    env.runner.startup()
+    env.adapter.add(msg("很久以前说的话", seq=1, msg_time=TEST_NOW - 11 * 60))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == [] and env.llm.calls == []
+    assert db.count_chat_samples_since(0) == 1
+
+
+def test_all_mode_replies_share_the_qa_hourly_quota(tmp_path, db):
+    # all 模式的回复走问答的发送通道：计入 limit.per_group_hourly，额度用尽后记 conversation_skipped_rate_limit
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("回复"), group_reply_mode="all",
+                   limit={"min_interval_seconds": [0, 0], "per_group_hourly": 1})
+    env.runner.startup()
+    env.adapter.add(msg("第一句", seq=1), msg("第二句", seq=2))
+    assert env.runner.tick() == 2
+    assert env.adapter.sent == [("1@chatroom", "回复")]
+    assert _statuses(db) == ["conversation_answered", "conversation_skipped_rate_limit"]
+
+
+def test_all_mode_disables_the_periodic_proactive_burst(tmp_path, db):
+    # all 模式每条消息都会回复，不再每 interval_minutes 主动找话题：即使周期到期、有新的群聊样本也不调用模型
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("不应被用到"), group_reply_mode="all")
+    env.runner.startup()
+    db.add_chat_sample("1@chatroom", "成员1", "在聊", msg_time=TEST_NOW - 60, now=TEST_NOW - 60)
+    db.set_setting("chatter_last_1@chatroom", str(TEST_NOW - 600))
+    assert env.runner.tick() == 0
+    assert env.adapter.sent == [] and env.llm.calls == []
+
+
+def test_all_mode_replies_to_a_direct_image_with_the_image_attached(tmp_path, db):
+    # 群成员直接发一张图片（没有文字）：all 模式下也回复，并把这张图片本身作为附件交给模型
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("这图不错"), group_reply_mode="all")
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(png_bytes())
+    env.adapter.attachments[("1@chatroom", 1)] = str(shot)
+    env.runner.startup()
+    env.adapter.add(msg("", seq=1, msg_type="图片"))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == [("1@chatroom", "这图不错")]
+    content = env.llm.calls[0][1][-1]["content"]
+    assert isinstance(content, list)
+    assert content[0] == {"type": "text", "text": f"【本次提问】{IMAGE_ONLY_QUESTION}"}
+    assert content[-1]["type"] == "image_url"
+
+
+def test_all_mode_ignores_a_direct_sticker_when_recognition_is_disabled(tmp_path, db):
+    # 表情包内容取不出来：没开识别时看不到表情，就不回复直接发来的表情包（否则只能答非所问）
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("不应被用到"), group_reply_mode="all")
+    env.runner.startup()
+    env.adapter.add(msg("", seq=1, msg_type="动画表情"))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == [] and env.llm.calls == []
+
+
+def test_all_mode_replies_to_a_direct_sticker_when_recognition_is_enabled(tmp_path, db):
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("笑死"), group_reply_mode="all",
+                   stickers={"dir": str(tmp_path / "stickers"), "recognize_received": True})
+    shot = tmp_path / "sticker.png"
+    shot.write_bytes(png_bytes())
+    env.adapter.captured_sticker = str(shot)
+    env.runner.startup()
+    env.adapter.add(msg("", seq=1, msg_type="动画表情"))
+    assert env.runner.tick() == 1
+    assert env.adapter.sent == [("1@chatroom", "笑死")]
+    content = env.llm.calls[0][1][-1]["content"]
+    assert isinstance(content, list)
+    assert content[0] == {"type": "text", "text": f"【本次提问】{STICKER_ONLY_QUESTION}"}
+    assert content[-1]["type"] == "image_url"
+
+
+def test_all_mode_keeps_mention_qa_keyword_and_welcome_handling(tmp_path, db):
+    # @ 提问仍走问答流程（不重复回复），关键词仍按规则回复；all 只在普通消息上生效
+    env = make_env(tmp_path, db, with_chatter=True, llm=FakeLLM("问答回复"), group_reply_mode="all",
+                   limit={"min_interval_seconds": [0, 0], "per_group_per_minute": 10})
+    env.runner.startup()
+    env.adapter.add(msg("@小助手 你好", seq=1), msg("服务器故障", seq=2))
+    assert env.runner.tick() == 2
+    assert env.adapter.sent == [("1@chatroom", "问答回复"), ("1@chatroom", "正在处理")]
+    assert _statuses(db) == ["answered"]

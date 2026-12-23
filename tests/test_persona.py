@@ -32,7 +32,7 @@ def test_render_empty_and_full_profile():
 
 
 def test_render_system_prompt_accepts_other_rules():
-    # 「只回答本次提问」只适用于请求里确实标出了「本次提问」的问答（如欢迎语、主动发言就没有这样的消息），
+    # 「只回答本次提问」只适用于请求里确实标出了「本次提问」的问答（如欢迎语就没有这样的消息），
     # 但「不要 @、不要点名」对发给群里的每类消息都适用
     prompt = render_system_prompt("你是小助手", StyleProfile(), rules=RULES_WITHOUT_QUESTION_MARK)
     assert "只回答标记为「本次提问」" not in prompt and "本次提问" not in prompt
@@ -41,7 +41,7 @@ def test_render_system_prompt_accepts_other_rules():
 
 
 def test_reply_rules_allow_emoji():
-    # 两套回答规则（问答；欢迎语与主动发言）都要说明可以使用 emoji：缺了哪一套，对应场景的回复就不会出现 emoji。
+    # 两套回答规则（问答与对话窗口；欢迎语）都要说明可以使用 emoji：缺了哪一套，对应场景的回复就不会出现 emoji。
     # 说明里同时写明两条约束——不要求每句都带（满屏 emoji 显得刻意）、不用 emoji 代替文字内容（否则模型可能只回一串表情）
     for rules in (REPLY_RULES, RULES_WITHOUT_QUESTION_MARK):
         assert rules.count("- 可以自然地使用 emoji") == 1

@@ -1,4 +1,4 @@
-"""主循环：发现白名单群的新消息，按路由分发，推进游标，检查主动发言的时机，并按计划触发风格进化。
+"""主循环：发现白名单群的新消息，按路由分发，推进游标，并按计划检查表情包目录、触发风格进化。
 
 每条消息最多处理一次：游标在处理之前就推进，处理途中进程崩溃时这条消息不会被重复处理。
 每一轮还会检查表情包目录（按扫描间隔为新文件建立索引，见 agent/stickers.py）。
@@ -165,9 +165,6 @@ class Runner:
         """
         now = self._clock()
         self._limiter.restore(self._db, now)
-        # 活跃限流器是独立的实例，问答的恢复不会带到它：主动发言的额度要单独恢复
-        if self._chatter is not None:
-            self._chatter.restore(now)
         for group_id in self._cfg.groups:
             if self._db.get_cursor(group_id) is None:
                 latest = self._adapter.recent_messages(group_id, 1)
@@ -177,7 +174,7 @@ class Runner:
         return {group_id: self._db.get_cursor(group_id) for group_id in self._cfg.groups}
 
     def tick(self) -> int:
-        """处理一轮新消息，检查是否该主动发言、是否该进化，返回本轮处理的消息条数。
+        """处理一轮新消息，检查到期待定 @、表情包扫描与风格进化，返回本轮处理的消息条数。
 
         每条消息在处理之前就推进游标：进程中途崩溃时，正在处理的那条不会被重复处理，
         代价是它可能得不到回复——宁可漏答一条，也不重复回复。
@@ -221,7 +218,7 @@ class Runner:
             listener.stop()
 
     def _serve(self, inbox: queue.Queue[NewMessage]) -> None:
-        """常驻模式的主循环：处理监听线程放进队列的消息，并周期性地做主动发言、表情包扫描、风格进化的检查。
+        """常驻模式的主循环：处理监听线程放进队列的消息，并周期性地做待定 @ 到期、表情包扫描、风格进化的检查。
 
         检查的时机：启动时一次；之后群里没有待处理的消息时（等满一个轮询间隔队列仍是空的），
         或者处理上一条消息就花了超过一个轮询间隔时——处理一条回复可能要几十秒，检查不能一直被推迟。
@@ -263,10 +260,9 @@ class Runner:
 
     def _periodic_checks(self) -> None:
         """一轮消息处理完之后的周期性检查：先回答已到期的待定 @（只 @ 没说话、也没等到补充的消息），
-        再逐个群检查是否到了主动发言的时机、按扫描间隔检查表情包目录、按计划触发风格进化。
+        再按扫描间隔检查表情包目录、按计划触发风格进化。
         各项检查自己处理出错的情况，互不影响。"""
         self._answer_expired_mentions(self._clock())
-        self._maybe_chatter()
         self._maybe_scan_stickers(self._clock())
         self._maybe_evolve(self._clock())
 
@@ -317,13 +313,11 @@ class Runner:
                 # 每窗口回复条数；限流、免打扰、时效照常生效（见 _reply_as_conversation / converse）
                 self._reply_as_conversation(message, now)
             elif (self._chatter is not None and self._chatter.in_window(message.group_id, now)
-                    and not is_stale(message, now, self._cfg.max_question_age_minutes)
-                    and self._chatter.window_replies_used(message.group_id)
-                    < self._cfg.chatter_max_replies_per_window):
+                    and not is_stale(message, now, self._cfg.max_question_age_minutes)):
                 # 对话窗口内的普通消息：照常写入群聊样本（它也是群成员的新消息），然后直接回复，不需要 @。
-                # 是否在窗口内、窗口的回复条数是否用完由活跃服务按群记录；回复计入问答的每小时额度
-                # （见 ChatterService.converse）。停机期间积压的旧消息只写样本、不回复：
-                # 对话窗口可能是重启前留下的，回复一条一小时前的消息只会让人莫名其妙
+                # 是否在窗口内由对话窗口按群记录；窗口内回复没有条数上限，每回复一条窗口都会续期。
+                # 回复计入问答的每小时额度（见 ChatterService.converse）。
+                # 停机期间积压的旧消息只写样本、不回复：窗口可能是重启前留下的，回复旧消息只会让人莫名其妙
                 self._chatter.converse(message, self._context_for(message), now)
         elif decision.kind == "media":
             # all 模式：群成员直接发来的图片、表情包也像一条发言那样得到回应（直接发的文件仍只作上下文）；
@@ -406,32 +400,9 @@ class Runner:
             self._open_window(message.group_id)
 
     def _open_window(self, group_id: str) -> None:
-        """回复发出之后打开这个群的对话窗口；没有接入活跃服务（chatter 为 None）时什么都不做。"""
+        """回复发出之后打开这个群的对话窗口；没有接入对话窗口服务（chatter 为 None）时什么都不做。"""
         if self._chatter is not None:
             self._chatter.open_window(group_id, self._clock())
-
-    def _maybe_chatter(self) -> None:
-        """这一轮的消息处理完之后，逐个检查是否到了主动发言的时机。
-
-        没有接入活跃服务（chatter 为 None）时什么都不做。发言条件由活跃服务判断（见 ChatterService.maybe_start）：
-        这里只负责取场景——这个群最近 interval_minutes 内的群聊样本，并且只在到了发言时间后才去查，
-        否则每几秒一轮的轮询都要扫一遍样本表。
-        """
-        if self._chatter is None or self._cfg.group_reply_mode == GROUP_REPLY_MODE_ALL:
-            # all 模式每条消息都会回复，不再按间隔主动找话题，避免重复发言
-            return
-        for group_id in self._cfg.groups:
-            try:
-                now = self._clock()
-                if self._chatter.due(group_id, now):
-                    # 场景最多取最近 context_messages 条，与问答的上下文一样：只看最近若干条发言，提示词的长度才有上限。
-                    # 只取这段时间内发出的消息：停机期间积压的旧消息不是正在聊的话题，不能作为主动发言的场景
-                    samples = self._db.chat_samples_since(
-                        group_id, now - self._cfg.chatter_interval_minutes * 60, self._cfg.context_messages)
-                    self._chatter.maybe_start(group_id, now, samples)
-            except Exception:
-                # 单个群的主动发言出错（如数据库故障）不能拖住其他群，也不能影响后面的进化检查：记录完整堆栈后继续
-                log.exception("[runner] chatter_failed group_id=%s", group_id)
 
     def _maybe_evolve(self, now: float) -> None:
         should_run, reason = self._evolver.should_run(now)

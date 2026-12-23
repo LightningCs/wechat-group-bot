@@ -21,15 +21,8 @@ DEFAULT_MEDIA_DIR = "data/media"
 DEFAULT_WELCOME_COOLDOWN_MINUTES = 10
 DEFAULT_MENTION_FOLLOWUP_SECONDS = 15
 DEFAULT_WELCOME_INSTRUCTION = "简短友好，一两句话，介绍自己能帮忙做什么"
-DEFAULT_CHATTER_INTERVAL_MINUTES = 5
-DEFAULT_CHATTER_MESSAGES_PER_BURST = 2
-# 一次主动发言的条数上限：再多就成了刷屏，也会更快耗尽每小时的活跃额度
-MAX_CHATTER_MESSAGES_PER_BURST = 3
-DEFAULT_CHATTER_BURST_GAP_SECONDS = 8
 DEFAULT_CHATTER_LISTEN_SECONDS = 60
-DEFAULT_CHATTER_MAX_REPLIES_PER_WINDOW = 3
-DEFAULT_CHATTER_MAX_PER_HOUR = 6
-DEFAULT_CHATTER_INSTRUCTION = "贴合群里最近聊的话题，简短自然，不要刷屏，不点名、不使用 @"
+DEFAULT_CHATTER_REPLY_GAP_SECONDS = 8
 # 群聊回复模式（对应 AstrBot 插件的 group_reply_mode）：
 # window = 只在被 @/前缀提问、关键词命中、对话窗口内回复；all = 白名单群里每条群成员消息都回复
 GROUP_REPLY_MODE_WINDOW = "window"
@@ -88,13 +81,8 @@ class Config:
     welcome_cooldown_minutes: int
     welcome_instruction: str
     chatter_enabled: bool
-    chatter_interval_minutes: int
-    chatter_messages_per_burst: int
-    chatter_burst_gap_seconds: int
     chatter_listen_seconds: int
-    chatter_max_replies_per_window: int
-    chatter_max_per_hour: int
-    chatter_instruction: str
+    chatter_reply_gap_seconds: int
     group_reply_mode: str
     stickers_enabled: bool
     stickers_dir: str
@@ -200,7 +188,7 @@ def _parse_non_negative_int(raw: Any, field: str) -> int:
 def _parse_positive_int(raw: Any, field: str, maximum: int | None = None) -> int:
     """取一个正整数配置项，可选用 maximum 限定上限。
 
-    这些值是间隔、时长或条数，0 与负数都没有意义：例如主动发言的间隔为 0 时，每一轮轮询都会重新尝试发言。
+    这些值是间隔、时长或条数，0 与负数都没有意义：例如对话窗口时长为 0 时窗口刚打开就结束了。
     """
     value = _parse_non_negative_int(raw, field)
     if value < 1:
@@ -262,32 +250,19 @@ def _load_welcome(raw: Any) -> tuple[bool, int, str]:
 
 
 def _load_chatter(raw: Any) -> dict[str, Any]:
-    """chatter 段：主动活跃模式的开关、节奏、数量上限与发言要求。
+    """chatter 段：对话窗口的开关、时长，以及窗口内两条回复之间的等待。
 
     返回的字典以 Config 的同名字段为键，构造 Config 时直接展开。
     """
     section = ("chatter",)
     return {
         "chatter_enabled": _parse_bool(_get_opt(raw, (*section, "enabled"), True), "chatter.enabled"),
-        "chatter_interval_minutes": _parse_positive_int(
-            _get_opt(raw, (*section, "interval_minutes"), DEFAULT_CHATTER_INTERVAL_MINUTES),
-            "chatter.interval_minutes"),
-        "chatter_messages_per_burst": _parse_positive_int(
-            _get_opt(raw, (*section, "messages_per_burst"), DEFAULT_CHATTER_MESSAGES_PER_BURST),
-            "chatter.messages_per_burst", maximum=MAX_CHATTER_MESSAGES_PER_BURST),
-        "chatter_burst_gap_seconds": _parse_non_negative_int(
-            _get_opt(raw, (*section, "burst_gap_seconds"), DEFAULT_CHATTER_BURST_GAP_SECONDS),
-            "chatter.burst_gap_seconds"),
         "chatter_listen_seconds": _parse_positive_int(
             _get_opt(raw, (*section, "listen_seconds"), DEFAULT_CHATTER_LISTEN_SECONDS),
             "chatter.listen_seconds"),
-        "chatter_max_replies_per_window": _parse_positive_int(
-            _get_opt(raw, (*section, "max_replies_per_window"), DEFAULT_CHATTER_MAX_REPLIES_PER_WINDOW),
-            "chatter.max_replies_per_window"),
-        "chatter_max_per_hour": _parse_positive_int(
-            _get_opt(raw, (*section, "max_per_hour"), DEFAULT_CHATTER_MAX_PER_HOUR), "chatter.max_per_hour"),
-        "chatter_instruction": _parse_instruction(
-            _get_opt(raw, (*section, "instruction"), DEFAULT_CHATTER_INSTRUCTION), "chatter.instruction"),
+        "chatter_reply_gap_seconds": _parse_non_negative_int(
+            _get_opt(raw, (*section, "reply_gap_seconds"), DEFAULT_CHATTER_REPLY_GAP_SECONDS),
+            "chatter.reply_gap_seconds"),
     }
 
 

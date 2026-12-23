@@ -126,7 +126,7 @@ class WeChatAdapter(Protocol):
 | `limit.per_group_per_minute` | `1` | 每个群每分钟最多回复条数 |
 | `limit.min_interval_seconds` | `[20, 60]` | 两次发送之间的随机间隔范围 |
 | `limit.quiet_hours` | `23:00-08:00` | 免打扰时段，不发送任何回复 |
-| `poll.interval_seconds` | `1` | 监听线程检查新消息的间隔（秒）；也是主动发言、风格进化、表情包扫描等周期性检查的最小间隔 |
+| `poll.interval_seconds` | `1` | 监听线程检查新消息的间隔（秒）；也是风格进化、表情包扫描等周期性检查的最小间隔 |
 | `poll.batch_size` | `30` | 每个群每次最多读取的新消息条数（监听线程与 `tick()` 相同） |
 | `storage.path` | `data/bot.db` | SQLite 文件路径 |
 | `storage.chat_sample_retention_days` | `30` | 群聊样本保留天数 |
@@ -330,6 +330,16 @@ class WeChatAdapter(Protocol):
 - **停用主动发言**：all 模式下不再执行 `chatter.interval_minutes` 的主动发言检查（每条消息都会回应，主动找话题会重复）。
 - **限流与时效**：all 模式的回复计入问答的每小时额度（`limit.per_group_hourly`），不受 `limit.per_group_per_minute` 约束；免打扰时段、`qa.max_question_age_minutes` 时效照常生效，停机期间积压的旧消息不回复。
 - **其余路由不变**：@ 提问与前缀触发仍走问答流程，关键词规则仍优先于普通消息回复，入群欢迎照旧。
+
+### 17.7 对话窗口简化（2026-12-23 追加）
+
+按使用反馈，window 模式做了简化：**移除每窗口回复条数上限与每 5 分钟的主动发言**。本节取代 17.5 中关于主动发言节奏、活跃额度与每窗口回复上限的约定，以及 17.6 中「all 模式停用周期主动发言」「受 chatter.max_replies_per_window 限制」的表述。
+
+- **对话窗口的打开**：只由成功发出的问答回复（`answered`）与关键词回复打开。不再有主动发言；群里没人 @ 也不在窗口内时，普通消息只写入群聊样本，不回复、不调用模型。
+- **无条数上限**：窗口内群成员的每条文字消息都得到回复（`converse`），只要窗口还在（每条成功回复都会把截止时间续期 `chatter.listen_seconds` 秒）就一直回复；静默满 `chatter.listen_seconds`（默认 60 秒）窗口才结束。
+- **配置**：`chatter` 段只保留 `enabled`（对话窗口开关，默认 `true`）、`listen_seconds`（默认 60）、`reply_gap_seconds`（窗口内两次回复间的等待，默认 8，0 表示不等待）；移除 `interval_minutes`、`messages_per_burst`、`burst_gap_seconds`、`max_replies_per_window`、`max_per_hour`、`instruction` 六个配置项及对应的主动发言实现（`maybe_start`/`due`/解析 burst 等）、活跃限流器与重启恢复。
+- **额度与记录不变**：窗口内回复仍计入问答的每小时额度 `limit.per_group_hourly`（重启后仍占额度），不受 `limit.per_group_per_minute` 约束；免打扰、时效、发送结果写入 `qa_log`（`conversation_*`）与不计入风格进化的规则不变。
+- 相关无用的数据库查询（`recent_qa_send_times`、`chat_samples_since`）一并移除；`chat_sample` 表仍供风格进化使用，照常记录普通群消息。
 
 ---
 

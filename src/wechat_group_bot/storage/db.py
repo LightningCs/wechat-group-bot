@@ -165,7 +165,6 @@ class Database:
 
         问答取 status='answered' 的记录，欢迎语取 status='welcome_sent' 的记录，关键词取已回复（replied=1）的命中，
         对话窗口内的回复取 status='conversation_answered' 的记录：它计入问答的每小时额度，重启后仍要占额度。
-        主动发言（chatter_sent）占的是独立的活跃额度，由 recent_qa_send_times 恢复，不在此列。
         以上都只在发送成功后才写入。
         写入时间比限流器记下的发送时刻略晚（相差一次发送的耗时），恢复出的限流窗口因此最多短几秒。
         """
@@ -185,19 +184,6 @@ class Database:
              ORDER BY sent_at
             """,
             (since, since, since, since),
-        ).fetchall()
-        return [(str(row[0]), float(row[1])) for row in rows]
-
-    def recent_qa_send_times(self, statuses: tuple[str, ...], since: float) -> list[tuple[str, float]]:
-        """自 since 起、状态在 statuses 里的问答记录的 (group_id, 时间)，按时间升序。
-
-        调用方只应传入「发送成功后才写入」的状态：主动发言的活跃限流计数在重启后靠它恢复
-        （chatter_sent），没发出去的记录不占额度。
-        """
-        rows = self._conn.execute(
-            "SELECT group_id, created_at AS sent_at FROM qa_log"
-            f" WHERE status IN ({', '.join('?' for _ in statuses)}) AND created_at >= ? ORDER BY sent_at",
-            (*statuses, since),
         ).fetchall()
         return [(str(row[0]), float(row[1])) for row in rows]
 
@@ -265,23 +251,6 @@ class Database:
         rows = self._conn.execute(
             "SELECT group_id, sender_alias, text, msg_time FROM chat_sample ORDER BY id DESC LIMIT ?",
             (limit,),
-        ).fetchall()
-        return [dict(r) for r in reversed(rows)]
-
-    def chat_samples_since(self, group_id: str, since: float, limit: int) -> list[dict]:
-        """某个群自 since 以来发出的群聊样本，按写入先后排列（旧的在前），最多 limit 条（取最近的）。
-
-        主动活跃以这段时间的群聊为场景。不能先取全库最近 limit 条再按群过滤：
-        其他群的消息一多，就会把这个群的样本挤出结果，让这个群看起来「没有新消息」。
-        筛选用的是消息的发送时间 msg_time，而不是写入时间 created_at：停机期间积压的消息在重启后才处理，
-        写入时间是「现在」，按它筛选会把一小时前的聊天当成群里正在聊的话题。
-        """
-        if limit <= 0:
-            return []
-        rows = self._conn.execute(
-            "SELECT group_id, sender_alias, text, msg_time FROM chat_sample"
-            " WHERE group_id = ? AND msg_time >= ? ORDER BY id DESC LIMIT ?",
-            (group_id, since, limit),
         ).fetchall()
         return [dict(r) for r in reversed(rows)]
 

@@ -36,7 +36,7 @@ class RateLimiter:
         """返回 (是否允许发送, 原因)。原因用于写日志和 qa_log.status。
 
         per_minute=False 时不看每分钟上限，只检查免打扰与每小时上限：对话窗口内的回复与问答共用每小时额度，
-        但每分钟 1 条的上限会让窗口里的连续回复全部被挡住，它的条数由 chatter.max_replies_per_window 限制。
+        但每分钟 1 条的上限会让窗口里的连续回复全部被挡住；窗口内回复本来就没有条数上限，只靠静默超时关闭。
         """
         if self.in_quiet_hours(now):
             return False, "quiet"

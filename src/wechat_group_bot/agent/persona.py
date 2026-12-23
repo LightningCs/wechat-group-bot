@@ -117,7 +117,7 @@ REPLY_RULES = (
     f"{_NO_MENTION_RULE}\n"
     f"{_EMOJI_RULE}"
 )
-# 欢迎语与主动发言的请求里没有带「本次提问」标记的消息：「只回答带标记的那一条」对它们没有意义，
+# 欢迎语的请求里没有带「本次提问」标记的消息：「只回答带标记的那一条」对它没有意义，
 # 反而会让模型去找一个并不存在的标记，所以只保留不点名、不使用 @ 的规则
 # emoji 规则对发给群里的每一类消息都适用，所以两套规则都带上
 RULES_WITHOUT_QUESTION_MARK = f"{_RULES_HEADER}{_NO_MENTION_RULE}\n{_EMOJI_RULE}"

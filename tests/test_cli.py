@@ -208,8 +208,8 @@ def test_run_passes_a_welcome_service_to_the_runner(tmp_path, monkeypatch):
     assert welcome._limiter is created["args"][5]
 
 
-def test_run_passes_a_chatter_service_with_its_own_rate_limiter_to_the_runner(tmp_path, monkeypatch):
-    # 活跃服务只在命令行入口处组装：漏传不会报错，但群里永远不会有主动发言
+def test_run_passes_a_chatter_service_sharing_the_qa_rate_limiter_to_the_runner(tmp_path, monkeypatch):
+    # 对话窗口服务只在命令行入口处组装：漏传不会报错，但对话窗口内的消息永远不会得到回复
     created = {}
 
     class RecordingRunner:
@@ -219,7 +219,7 @@ def test_run_passes_a_chatter_service_with_its_own_rate_limiter_to_the_runner(tm
         def run_forever(self):
             raise KeyboardInterrupt  # 相当于启动后立刻按下 Ctrl+C
 
-    config = str(_config_path(tmp_path, chatter={"max_per_hour": 4, "burst_gap_seconds": 9}))
+    config = str(_config_path(tmp_path, chatter={"reply_gap_seconds": 9}))
     monkeypatch.setattr(cli, "setup_logging", lambda log_path: None)
     monkeypatch.setattr(cli, "_adapter_for", lambda cfg: SimpleNamespace(check=lambda: (True, "ok")))
     monkeypatch.setattr(cli, "_open_db", lambda cfg: Database(str(tmp_path / "bot.db")))
@@ -227,17 +227,11 @@ def test_run_passes_a_chatter_service_with_its_own_rate_limiter_to_the_runner(tm
     assert main(["run", "--config", config]) == 0
     chatter = created["kwargs"].get("chatter")
     assert isinstance(chatter, ChatterService)
-    # 主动发言不占问答额度：活跃服务的限流器必须独立于问答限流器（传给主循环的第 6 个位置参数），
-    # 每小时上限取 chatter.max_per_hour，发送间隔取 chatter.burst_gap_seconds
-    answer_limiter, chatter_limiter = created["args"][5], chatter._limiter
-    assert chatter_limiter is not answer_limiter
-    assert chatter_limiter.wait_seconds() == 9
     # 窗口内回复计入问答的每小时额度：converse 用的发送器建在与问答共用的那个限流器上
+    # （即传给主循环的第 6 个位置参数），发送前的等待取 chatter.reply_gap_seconds
+    answer_limiter = created["args"][5]
     assert chatter._reply_sender._limiter is answer_limiter
-    for _ in range(4):
-        chatter_limiter.record("1@chatroom", 1.0)
-    assert chatter_limiter.check("1@chatroom", 2.0) == (False, "hourly")
-    assert answer_limiter.check("1@chatroom", 2.0) == (True, "")
+    assert chatter._cfg.chatter_reply_gap_seconds == 9
 
 
 # ---- 表情包 ----
@@ -343,6 +337,6 @@ def test_run_shares_one_sticker_library_between_qa_and_chatter(tmp_path, monkeyp
     library = created["kwargs"].get("stickers")
     assert isinstance(library, StickerLibrary)
     assert library._dir == Path("data/stickers")
-    # 问答服务是传给主循环的第 4 个位置参数；活跃服务内部用问答服务的发送流程
+    # 问答服务是传给主循环的第 4 个位置参数；对话窗口服务内部用问答服务的发送流程
     assert created["args"][3]._stickers is library
-    assert created["kwargs"]["chatter"]._sender._stickers is library
+    assert created["kwargs"]["chatter"]._reply_sender._stickers is library

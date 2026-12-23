@@ -49,7 +49,7 @@ def test_restore_rebuilds_hourly_limit_from_send_history(db, tmp_path):
 
 
 def test_check_can_ignore_the_per_minute_cap(tmp_path):
-    # 对话窗口内的回复只受每小时额度与免打扰约束（每分钟上限是问答的发送节奏，窗口内的连续回复由 max_replies_per_window 限制）
+    # 对话窗口内的回复只受每小时额度与免打扰约束（每分钟上限是问答的发送节奏，窗口内的连续回复不受它限制）
     rl = RateLimiter(write_config(tmp_path, limit={"min_interval_seconds": [0, 0],
                                                    "per_group_hourly": 3, "per_group_per_minute": 1}))
     now = _ts(12)

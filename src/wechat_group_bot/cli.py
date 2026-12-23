@@ -81,12 +81,11 @@ def cmd_run(args) -> int:
     db = _open_db(cfg)
     llm = _llm_for(cfg)
     limiter = RateLimiter(cfg)
-    # 表情包库由问答与活跃服务共用（同一份索引与清单）；主循环靠它定期扫描表情包目录
+    # 表情包库由问答与对话窗口服务共用（同一份索引与清单）；主循环靠它定期扫描表情包目录
     stickers = StickerLibrary(db, llm, cfg)
     qa = AnswerService(db, adapter, llm, cfg, limiter, stickers=stickers)
     evolver = Evolver(db, llm, cfg)
     welcome = WelcomeService(db, adapter, llm, cfg, limiter)
-    # 活跃服务自带独立的限流器（每小时上限取 chatter.max_per_hour）：主动发言不占用问答的发送额度；
     # 对话窗口内的回复计入问答的每小时额度，传入问答与欢迎语共用的那个限流器
     chatter = ChatterService(db, adapter, llm, cfg, stickers=stickers, reply_limiter=limiter)
     try:

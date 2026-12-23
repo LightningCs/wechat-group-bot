@@ -55,48 +55,13 @@ def test_last_welcome_time_only_counts_sent_welcomes_per_group(db):
 
 def test_recent_send_times_counts_sent_welcomes_and_window_replies(db):
     # 欢迎语、窗口内回复与问答共用限流：重启后恢复限流计数时，发出去的欢迎语与窗口内回复同样占发送额度；
-    # 没发出去的、主动发言（占的是活跃额度）以及窗口之外的不算
+    # 没发出去的、没真正回复的、其他状态以及一小时之前的记录不算
     db.add_qa("1@chatroom", "", "新成员加入", "欢迎", 0, "welcome_sent", now=100)
     db.add_qa("1@chatroom", "", "新成员加入", "", 0, "welcome_failed", now=101)
     db.add_qa("2@chatroom", "", "新成员加入", "欢迎", 0, "welcome_sent", now=40)
     db.add_qa("3@chatroom", "甲", "消息", "回复", 0, "conversation_answered", now=120)
     db.add_qa("3@chatroom", "甲", "消息", "", 0, "conversation_skipped_rate_limit", now=121)
-    db.add_qa("4@chatroom", "", "主动活跃", "消息", 0, "chatter_sent", now=130)
     assert db.recent_send_times(60) == [("1@chatroom", 100.0), ("3@chatroom", 120.0)]
-
-
-def test_recent_qa_send_times_filters_by_status(db):
-    # 活跃限流在重启后恢复时，只统计真正发出去的活跃消息与窗口内回复：
-    # 没发出去的（生成失败）、问答的发送记录和一小时之前的记录都不占活跃额度
-    db.add_qa("1@chatroom", "", "主动活跃", "一", 0, "chatter_sent", now=100)
-    db.add_qa("1@chatroom", "甲", "消息", "回复", 0, "conversation_answered", now=103)
-    db.add_qa("1@chatroom", "", "主动活跃", "", 0, "chatter_failed", now=104)
-    db.add_qa("2@chatroom", "甲", "问", "答", 0, "answered", now=105)
-    db.add_qa("1@chatroom", "", "主动活跃", "旧的", 0, "chatter_sent", now=50)
-    assert db.recent_qa_send_times(("chatter_sent", "conversation_answered"), 60) == [
-        ("1@chatroom", 100.0), ("1@chatroom", 103.0)]
-
-
-def test_chat_samples_since_returns_one_group_within_the_window(db):
-    # 主动活跃的场景只取「这个群」「这段时间内」的群聊样本，按时间先后排列；
-    # 其他群的消息再多，也不会把这个群的样本挤出结果
-    db.add_chat_sample("1@chatroom", "成员1", "窗口之前的消息", msg_time=100, now=100)
-    db.add_chat_sample("1@chatroom", "成员2", "刚才的消息", msg_time=950, now=951)
-    db.add_chat_sample("1@chatroom", "成员3", "最新的一条", msg_time=990, now=990)
-    for i in range(20):
-        db.add_chat_sample("2@chatroom", f"成员{i}", f"别的群的消息{i}", msg_time=995, now=995)
-    rows = db.chat_samples_since("1@chatroom", since=900, limit=10)
-    assert [r["text"] for r in rows] == ["刚才的消息", "最新的一条"]
-    assert db.chat_samples_since("1@chatroom", since=900, limit=1)[0]["text"] == "最新的一条"
-    assert db.chat_samples_since("2@chatroom", since=1000, limit=10) == []
-
-
-def test_chat_samples_since_filters_by_message_time_not_processing_time(db):
-    # 停机期间积压的消息在重启后才处理：样本的 created_at 是「现在」，msg_time 才是消息实际发出的时间。
-    # 场景要的是「这段时间群里正在聊的」，必须按 msg_time 筛选，否则积压的旧消息会被当成正在进行的聊天
-    db.add_chat_sample("1@chatroom", "成员1", "一小时前的消息", msg_time=100, now=3600)
-    db.add_chat_sample("1@chatroom", "成员2", "刚才的消息", msg_time=3500, now=3501)
-    assert [r["text"] for r in db.chat_samples_since("1@chatroom", since=3000, limit=10)] == ["刚才的消息"]
 
 
 def test_style_versions_and_rollback(db):

@@ -28,6 +28,8 @@ SKIPPED_QUIET = "skipped_quiet"
 SKIPPED_STALE = "skipped_stale"
 LLM_FAILED = "llm_failed"
 SEND_FAILED = "send_failed"
+# 发送前发现桌面不可用（熄屏/锁屏），等满 qa.max_question_age_minutes 仍未恢复：这条回复没有发出去，跳过而非发送故障
+SEND_SKIPPED_DESKTOP = "send_skipped_desktop"
 
 SEGMENT_CHARS = 500
 # 提示词里标出「本次要回答的那一条」的标记：系统提示词的回答规则要求模型只回应带这个标记的消息。
@@ -46,6 +48,8 @@ ATTACHMENT_TIMEOUT_SECONDS = 60
 # 发送回复之前，还在运行的附件线程最多再等这么久。附件线程里只有表情包截图（见 capture_sticker）会操作微信窗口：
 # 它还在运行时发送回复，两边争用同一个窗口，回复可能被发进截图线程刚打开的会话
 ATTACHMENT_JOIN_SECONDS = 2
+# 发送前发现桌面不可用（熄屏/锁屏）时，每隔这么久再检查一次桌面是否恢复
+DESKTOP_CHECK_INTERVAL_SECONDS = 2
 # 表情包截图的截止时间（从开始截图起算的秒数）：截图线程自己按它放弃，所以必须小于 ATTACHMENT_TIMEOUT_SECONDS——
 # 问答流程不再等它之后，它不能还在操作微信窗口
 STICKER_CAPTURE_TIMEOUT_SECONDS = 45
@@ -84,7 +88,8 @@ class AnswerService:
 
     def __init__(self, db: Database, adapter: WeChatAdapter, llm: LLMClient, cfg: Config,
                  limiter: RateLimiter, clock: Callable[[], float] = time.time,
-                 sleep: Callable[[float], None] = time.sleep, stickers: StickerLibrary | None = None):
+                 sleep: Callable[[float], None] = time.sleep, stickers: StickerLibrary | None = None,
+                 desktop_ready: Callable[[], bool] | None = None):
         self._db = db
         self._adapter = adapter
         self._llm = llm
@@ -94,6 +99,9 @@ class AnswerService:
         self._sleep = sleep
         # 表情包库：接入后系统提示词附带表情清单，回复里的表情请求（[表情: 编号]）会作为图片发出。不接入时行为与之前一致
         self._stickers = stickers
+        # 桌面可用性检查（见 utils/desktop.py）：熄屏/锁屏时发送必然失败，等桌面恢复再发。
+        # 不传（None）时不检查：单测与不依赖 Windows 桌面的调用方保持原行为
+        self._desktop_ready = desktop_ready
         # 最近一次附件处理线程。主循环是单线程的，只在处理提问时读写，用来保证同一时间只有一个附件线程在运行
         self._attachment_worker: threading.Thread | None = None
 
@@ -143,7 +151,8 @@ class AnswerService:
         outgoing = f"@{msg.sender_name} {text}" if text and self._cfg.mention_asker and msg.sender_name else text
         send_status = self.send_reply(msg.group_id, outgoing, sticker_ids)
         if send_status != "sent":
-            status = SKIPPED_QUIET if send_status == "quiet" else SEND_FAILED
+            status = (SKIPPED_QUIET if send_status == "quiet"
+                      else SEND_SKIPPED_DESKTOP if send_status == "desktop_unavailable" else SEND_FAILED)
             return self._record(msg, question, recorded, version, status)
         return self._record(msg, question, recorded, version, ANSWERED)
 
@@ -382,6 +391,20 @@ class AnswerService:
         if self._limiter.in_quiet_hours(now):
             log.info("[qa] skipped_quiet_before_send group_id=%s", group_id)
             return "quiet"
+        # 熄屏/锁屏时微信窗口收不到粘贴、点击会落到锁屏界面、截图也会失败：等桌面恢复后再发，
+        # 最多等 max_question_age_minutes 分钟（超过这个时长的回复已经失去意义）。恢复后重新按当前时间判断免打扰
+        if self._desktop_ready is not None and not self._desktop_ready():
+            waited = self._wait_for_desktop(group_id)
+            if waited is None:
+                log.warning("[qa] send_skipped_desktop_unavailable group_id=%s max_wait_seconds=%s",
+                            group_id, max(0, self._cfg.max_question_age_minutes * 60))
+                return "desktop_unavailable"
+            log.info("[qa] desktop_restored group_id=%s waited_seconds=%.1f", group_id, waited)
+            if self._limiter.in_quiet_hours(self._clock()):
+                log.info("[qa] skipped_quiet_before_send group_id=%s", group_id)
+                return "quiet"
+            # 发送时刻按桌面恢复、真正开始发送时算：限流记录用这个时间，不用等待之前的时间
+            now = self._clock()
         # 附件线程还没结束（截图卡住，附件等待已经超时）时，发送前最多再等 ATTACHMENT_JOIN_SECONDS 秒：
         # 它还在操作微信窗口，这时发送回复会与它争用窗口。等不完也照常发送，但留下日志
         worker = self._attachment_worker
@@ -424,6 +447,22 @@ class AnswerService:
         # 文字与表情都没有发出去：群里什么也没出现。因免打扰而一张表情都没发时按「免打扰跳过」处理（不是发送故障）；
         # 其余情况（回复只有表情而表情全部失败，或传入的文字只有空白）按发送失败处理
         return "quiet" if skipped_for_quiet else "send_failed"
+
+    def _wait_for_desktop(self, group_id: str) -> float | None:
+        """熄屏/锁屏时等待桌面恢复可用，返回实际等待的秒数；等满 max_question_age_minutes 仍未恢复返回 None。
+
+        等待期间主循环停在这里：桌面不可用时本来也发不出消息，监听线程照常把群里的新消息排进队列。
+        轮询间隔取 DESKTOP_CHECK_INTERVAL_SECONDS；时钟与 sleep 都来自构造参数，测试里可以推进假时钟。
+        """
+        started = self._clock()
+        max_wait = max(0, self._cfg.max_question_age_minutes * 60)
+        deadline = started + max_wait
+        log.info("[qa] desktop_unavailable_waiting group_id=%s max_wait_seconds=%s", group_id, max_wait)
+        while not self._desktop_ready():
+            if self._clock() >= deadline:
+                return None
+            self._sleep(DESKTOP_CHECK_INTERVAL_SECONDS)
+        return self._clock() - started
 
     def _send_segment(self, group_id: str, segment: str) -> bool:
         """发送一段文字，返回是否成功；失败的原因已经记录在日志里。"""

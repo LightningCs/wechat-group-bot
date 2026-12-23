@@ -14,7 +14,7 @@ from wechat_group_bot.adapter.fake import FakeAdapter
 from wechat_group_bot.agent import qa as qa_module
 from wechat_group_bot.agent.stickers import StickerLibrary
 from wechat_group_bot.agent.qa import (ANSWERED, EMPTY_QUESTION_TEXT, LLM_FAILED, SEND_FAILED,
-                                       SKIPPED_QUIET, SKIPPED_RATE_LIMIT, SKIPPED_STALE,
+                                       SEND_SKIPPED_DESKTOP, SKIPPED_QUIET, SKIPPED_RATE_LIMIT, SKIPPED_STALE,
                                        STICKER_ONLY_ANSWER, STICKER_SCREENSHOT_LABEL, AnswerService)
 from wechat_group_bot.config import KeywordRule
 from wechat_group_bot.core.ratelimit import RateLimiter
@@ -816,3 +816,80 @@ def test_sending_does_not_wait_once_the_sticker_capture_has_finished(tmp_path, d
                                   [msg("", seq=1, msg_type="动画表情")], now=TEST_NOW) == ANSWERED
     assert "[qa] attachment_timeout group_id=1@chatroom sort_seq=2" in caplog.text
     assert "attachment_worker_still_running" not in caplog.text
+
+
+# ---- 熄屏/锁屏保护：发送前桌面不可用时等桌面恢复再发 ----
+
+def test_send_waits_until_the_desktop_is_available_again(tmp_path, db):
+    # 熄屏/锁屏时发送必然失败（粘贴落空、点击到锁屏、截图失败）：发送前先检查桌面，
+    # 不可用就每隔 DESKTOP_CHECK_INTERVAL_SECONDS 秒检查一次，恢复后再发，而不是记 send_failed 丢掉回复
+    cfg = write_config(tmp_path, limit={"min_interval_seconds": [0, 0]})
+    clock = [TEST_NOW]
+    adapter = FakeAdapter()
+    answers = iter([False, False, True])
+    waited = []
+
+    def desktop_ready():
+        return next(answers, True)
+
+    def sleep(seconds):
+        waited.append(seconds)
+        clock[0] += seconds
+
+    service = AnswerService(db, adapter, FakeLLM("这是回答"), cfg, RateLimiter(cfg, randrange=lambda lo, hi: 0),
+                            clock=lambda: clock[0], sleep=sleep, desktop_ready=desktop_ready)
+    assert service.answer(msg("@小助手 你好", msg_time=TEST_NOW - 5), "你好", [], now=TEST_NOW) == ANSWERED
+    assert adapter.sent == [("1@chatroom", "这是回答")]
+    # 发送前的检查、等待循环里的第一次检查都是不可用，等 2 秒后重查才恢复（最前面那次 0 秒是发送间隔）
+    assert waited == [0, qa_module.DESKTOP_CHECK_INTERVAL_SECONDS]
+    assert clock[0] == TEST_NOW + qa_module.DESKTOP_CHECK_INTERVAL_SECONDS
+    # 等待结束时已经过了 2 秒：限流记录按真正发送的时刻算，而不是等待之前的时间
+    assert len(service._limiter._recent("1@chatroom", clock[0])) == 1
+    assert [row["status"] for row in db._conn.execute("SELECT status FROM qa_log")] == [ANSWERED]
+
+
+def test_send_is_skipped_when_the_desktop_never_comes_back(tmp_path, db, caplog):
+    # 等满 qa.max_question_age_minutes 仍未恢复：不再无限等下去，记 send_skipped_desktop（不是发送故障），
+    # 回复没有发出，也不重试同一条消息
+    cfg = write_config(tmp_path, limit={"min_interval_seconds": [0, 0]}, qa={"max_question_age_minutes": 1})
+    clock = [TEST_NOW]
+    adapter = FakeAdapter()
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        clock[0] += seconds
+
+    service = AnswerService(db, adapter, FakeLLM("这是回答"), cfg, RateLimiter(cfg, randrange=lambda lo, hi: 0),
+                            clock=lambda: clock[0], sleep=sleep, desktop_ready=lambda: False)
+    with caplog.at_level(logging.WARNING, logger="wechat_group_bot.qa"):
+        assert service.answer(msg("@小助手 你好", msg_time=TEST_NOW - 5), "你好", [], now=TEST_NOW) == SEND_SKIPPED_DESKTOP
+    assert adapter.sent == []
+    assert clock[0] == TEST_NOW + 60
+    assert "[qa] send_skipped_desktop_unavailable group_id=1@chatroom" in caplog.text
+    assert [row["status"] for row in db._conn.execute("SELECT status FROM qa_log")] == [SEND_SKIPPED_DESKTOP]
+    assert db.count_answered_qa_since(0) == 0
+
+
+def test_quiet_hours_are_rechecked_after_waiting_for_the_desktop(tmp_path, db):
+    # 等桌面恢复的期间进入了免打扰时段：恢复后按当前时间重新检查，不再发送，返回 quiet
+    cfg = write_config(tmp_path, limit={"min_interval_seconds": [0, 0], "quiet_hours": "23:00-08:00"})
+    clock = [_local_ts(22, 59, 58)]
+    adapter = FakeAdapter()
+    checks = iter([False, False, True])
+
+    def sleep(seconds):
+        clock[0] += seconds
+
+    service = AnswerService(db, adapter, FakeLLM("这是回答"), cfg, RateLimiter(cfg, randrange=lambda lo, hi: 0),
+                            clock=lambda: clock[0], sleep=sleep, desktop_ready=lambda: next(checks, True))
+    assert service.send_reply("1@chatroom", "你好") == "quiet"
+    assert adapter.sent == []
+    assert clock[0] >= _local_ts(23, 0, 0)
+
+
+def test_desktop_is_not_checked_when_no_checker_is_given(tmp_path, db):
+    # 不传 desktop_ready（单测、不依赖 Windows 桌面的调用方）时保持原行为：不检查桌面，直接就发
+    env = _make_env(tmp_path, db)
+    assert env.service.answer(msg("@小助手 你好"), "你好", [], now=TEST_NOW) == ANSWERED
+    assert env.adapter.sent == [("1@chatroom", "这是回答")]

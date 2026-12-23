@@ -7,8 +7,8 @@ import pytest
 from tests.helpers import TEST_NOW, FakeLLM, OrderedAdapter, index_stickers, msg, png_bytes, write_config
 from wechat_group_bot.adapter.fake import FakeAdapter
 from wechat_group_bot.agent.chatter import (
-    CONVERSATION_ANSWERED, CONVERSATION_LLM_FAILED, CONVERSATION_SEND_FAILED, CONVERSATION_SKIPPED_QUIET,
-    CONVERSATION_SKIPPED_RATE_LIMIT, ChatterService)
+    CONVERSATION_ANSWERED, CONVERSATION_LLM_FAILED, CONVERSATION_SEND_FAILED, CONVERSATION_SKIPPED_DESKTOP,
+    CONVERSATION_SKIPPED_QUIET, CONVERSATION_SKIPPED_RATE_LIMIT, ChatterService)
 from wechat_group_bot.agent.qa import STICKER_ONLY_ANSWER
 from wechat_group_bot.agent.stickers import StickerLibrary
 
@@ -144,6 +144,14 @@ def test_window_replies_count_against_the_qa_hourly_cap(tmp_path, db):
     assert env.service.converse(msg("二", seq=3), [], TEST_NOW + 6) == CONVERSATION_SKIPPED_RATE_LIMIT
     assert len(env.llm.calls) == 1 and len(env.adapter.sent) == 1
     assert _statuses(db) == [CONVERSATION_ANSWERED, CONVERSATION_SKIPPED_RATE_LIMIT]
+
+
+def test_converse_records_desktop_skip_status(tmp_path, db):
+    # 熄屏/锁屏等满时效仍未恢复：对话窗口内的回复记为 conversation_skipped_desktop（跳过而不是发送故障）
+    env = _make_env(tmp_path, db, llm=FakeLLM("回复"))
+    env.service._reply_sender.send_reply = lambda *a, **k: "desktop_unavailable"
+    assert env.service.converse(msg("在吗", seq=2), [], TEST_NOW + 5) == CONVERSATION_SKIPPED_DESKTOP
+    assert _statuses(db) == [CONVERSATION_SKIPPED_DESKTOP]
 
 
 def test_window_replies_are_not_bound_by_the_qa_per_minute_cap(tmp_path, db):

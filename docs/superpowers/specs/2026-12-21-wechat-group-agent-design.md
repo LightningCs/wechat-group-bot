@@ -341,6 +341,15 @@ class WeChatAdapter(Protocol):
 - **额度与记录不变**：窗口内回复仍计入问答的每小时额度 `limit.per_group_hourly`（重启后仍占额度），不受 `limit.per_group_per_minute` 约束；免打扰、时效、发送结果写入 `qa_log`（`conversation_*`）与不计入风格进化的规则不变。
 - 相关无用的数据库查询（`recent_qa_send_times`、`chat_samples_since`）一并移除；`chat_sample` 表仍供风格进化使用，照常记录普通群消息。
 
+### 17.8 熄屏/锁屏时的发送保护（2026-12-23 追加）
+
+熄屏或锁屏时，wechatauto 的 UIA 粘贴会落空、按坐标点击会落到锁屏窗口、截屏会报 `screen grab failed`，最终都变成 `send_failed`，这条回复就丢了。为此在统一发送流程 `AnswerService.send_reply` 里、真正发送之前加一道桌面检查：
+
+- **检查**（`utils/desktop.py::desktop_ready`，仅 Windows）：`OpenInputDesktop` 取当前输入桌面并确认名字为 `Default`（锁屏时是 `Winlogon` 等）；再用 PIL `ImageGrab` 截一小块屏幕确认截屏可用（熄屏时会失败）。检查本身抛异常按不可用处理。非 Windows 恒为可用。
+- **等待**：不可用时不再往下发送，每隔 `DESKTOP_CHECK_INTERVAL_SECONDS`（2 秒）重新检查，最多等 `qa.max_question_age_minutes`（默认 10 分钟）。等待期间主循环停在这里、监听线程照常把新消息排进队列。桌面恢复后按当前时间重新检查免打扰时段，再用恢复后的时间记录限流并发送。时钟与 `sleep` 仍来自构造参数。
+- **超时**：等满仍未恢复则放弃这次发送，返回 `desktop_unavailable`；调用方分别记为 `send_skipped_desktop`（问答）、`conversation_skipped_desktop`（对话窗口回复）、`welcome_skipped_desktop`（欢迎语）。都不是发送故障，不计入限流记录、不打开对话窗口、不开启欢迎冷却；关键词回复不标记为已回复。
+- **接入**：`AnswerService` 新增可选参数 `desktop_ready`，缺省 `None` 表示不检查（单测与不依赖 Windows 桌面的调用方保持原行为）。命令行入口 `cli.cmd_run` 把 `utils.desktop.desktop_ready` 传给问答、欢迎与对话窗口服务（后者传给其内部的 `AnswerService`）。
+
 ---
 
 ## 18. 第三阶段变更：emoji 与表情包（2026-12-22 确认）

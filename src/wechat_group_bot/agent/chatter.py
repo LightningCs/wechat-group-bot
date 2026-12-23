@@ -28,6 +28,7 @@ log = logging.getLogger("wechat_group_bot.chatter")
 CONVERSATION_ANSWERED = "conversation_answered"
 CONVERSATION_SKIPPED_QUIET = "conversation_skipped_quiet"
 CONVERSATION_SKIPPED_RATE_LIMIT = "conversation_skipped_rate_limit"
+CONVERSATION_SKIPPED_DESKTOP = "conversation_skipped_desktop"
 CONVERSATION_LLM_FAILED = "conversation_llm_failed"
 CONVERSATION_SEND_FAILED = "conversation_send_failed"
 # group_reply_mode=all 时，群成员直接发来的图片、表情包没有文字：用固定提示语标出「本次提问」，
@@ -46,7 +47,8 @@ class ChatterService:
 
     def __init__(self, db: Database, adapter: WeChatAdapter, llm: LLMClient, cfg: Config,
                  clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
-                 stickers: StickerLibrary | None = None, reply_limiter: RateLimiter | None = None):
+                 stickers: StickerLibrary | None = None, reply_limiter: RateLimiter | None = None,
+                 desktop_ready: Callable[[], bool] | None = None):
         self._db = db
         self._cfg = cfg
         self._clock = clock
@@ -57,7 +59,8 @@ class ChatterService:
         self._reply_limiter = reply_limiter if reply_limiter is not None else RateLimiter(cfg)
         # 回复走与问答相同的发送过程（发送前等待、复查免打扰、分段发送、计入限流）；
         # 表情包库与问答共用：窗口内回复与问答看到的是同一份表情清单
-        self._reply_sender = AnswerService(db, adapter, llm, cfg, self._reply_limiter, clock, sleep, stickers)
+        self._reply_sender = AnswerService(db, adapter, llm, cfg, self._reply_limiter, clock, sleep, stickers,
+                                           desktop_ready=desktop_ready)
 
     # ---- 对话窗口 ----
     def open_window(self, group_id: str, now: float) -> float | None:
@@ -140,7 +143,9 @@ class ChatterService:
                                                     wait_seconds=self._cfg.chatter_reply_gap_seconds)
         if send_status != "sent":
             # 发送前复查到免打扰时段：这一条没有发出去，属于跳过而不是故障
-            status = CONVERSATION_SKIPPED_QUIET if send_status == "quiet" else CONVERSATION_SEND_FAILED
+            status = (CONVERSATION_SKIPPED_QUIET if send_status == "quiet"
+                      else CONVERSATION_SKIPPED_DESKTOP if send_status == "desktop_unavailable"
+                      else CONVERSATION_SEND_FAILED)
             return self._record_conversation(msg, recorded, version, status, question=question)
         # 窗口随最后一条回复续期：聊得下去就一直保持开启，静默满 listen_seconds 秒才结束
         self._extend_window(msg.group_id, self._clock())

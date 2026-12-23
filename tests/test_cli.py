@@ -206,6 +206,9 @@ def test_run_passes_a_welcome_service_to_the_runner(tmp_path, monkeypatch):
     assert isinstance(welcome, WelcomeService)
     # 欢迎语与问答共用限流：欢迎服务拿到的限流器，必须就是传给主循环（第 6 个位置参数）、问答服务在用的那一个
     assert welcome._limiter is created["args"][5]
+    # 发送前的桌面可用性检查也要传下去：不传的话，熄屏时就又只能记 send_failed 丢回复
+    assert created["args"][3]._desktop_ready is cli.desktop_ready
+    assert welcome._sender._desktop_ready is cli.desktop_ready
 
 
 def test_run_passes_a_chatter_service_sharing_the_qa_rate_limiter_to_the_runner(tmp_path, monkeypatch):
@@ -232,6 +235,7 @@ def test_run_passes_a_chatter_service_sharing_the_qa_rate_limiter_to_the_runner(
     answer_limiter = created["args"][5]
     assert chatter._reply_sender._limiter is answer_limiter
     assert chatter._cfg.chatter_reply_gap_seconds == 9
+    assert chatter._reply_sender._desktop_ready is cli.desktop_ready
 
 
 # ---- 表情包 ----

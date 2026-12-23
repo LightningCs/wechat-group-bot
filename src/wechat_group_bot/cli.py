@@ -22,6 +22,7 @@ from wechat_group_bot.config import ConfigError, load_config
 from wechat_group_bot.core.ratelimit import RateLimiter
 from wechat_group_bot.runner import Runner
 from wechat_group_bot.storage.db import Database
+from wechat_group_bot.utils.desktop import desktop_ready
 
 log = logging.getLogger("wechat_group_bot.cli")
 
@@ -83,11 +84,13 @@ def cmd_run(args) -> int:
     limiter = RateLimiter(cfg)
     # 表情包库由问答与对话窗口服务共用（同一份索引与清单）；主循环靠它定期扫描表情包目录
     stickers = StickerLibrary(db, llm, cfg)
-    qa = AnswerService(db, adapter, llm, cfg, limiter, stickers=stickers)
+    # 发送前检查桌面是否可用（未熄屏、未锁屏）：不可用时等桌面恢复后再发，而不是当成发送失败丢掉回复
+    qa = AnswerService(db, adapter, llm, cfg, limiter, stickers=stickers, desktop_ready=desktop_ready)
     evolver = Evolver(db, llm, cfg)
-    welcome = WelcomeService(db, adapter, llm, cfg, limiter)
+    welcome = WelcomeService(db, adapter, llm, cfg, limiter, desktop_ready=desktop_ready)
     # 对话窗口内的回复计入问答的每小时额度，传入问答与欢迎语共用的那个限流器
-    chatter = ChatterService(db, adapter, llm, cfg, stickers=stickers, reply_limiter=limiter)
+    chatter = ChatterService(db, adapter, llm, cfg, stickers=stickers, reply_limiter=limiter,
+                             desktop_ready=desktop_ready)
     try:
         # 限流器与 AnswerService、WelcomeService 共用同一个实例：启动时恢复的限流计数才会作用到实际发送上，
         # 欢迎语也才会和问答共用每分钟、每小时的发送额度

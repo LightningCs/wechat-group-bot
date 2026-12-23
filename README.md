@@ -10,9 +10,12 @@
 智能体带固定人设，并会定期根据群聊和自己的问答记录自动调整说话风格；风格有历史版本，可随时回退。
 设计文档见 `docs/superpowers/specs/`。
 
+> **仅支持 Windows 桌面端**：本项目通过 `wechatauto-replica` 操作 Windows 版微信桌面客户端（UIA/Win32 发送消息、桌面截图识别表情、读取本机微信数据库），
+> 只能在 Windows 10/11 上运行；不支持 Linux、macOS、安卓（含安卓虚拟机）以及 Linux Docker 容器。
+
 ## 运行条件
 
-- Windows 10/11，微信 4.1.12 及以上的 Windows 客户端，闲置账号已登录且窗口在桌面上可见。
+- 仅支持 Windows 桌面端：Windows 10/11，微信 4.1.12 及以上的 Windows 客户端，闲置账号已登录且窗口在桌面上可见。
 - 本机有 OpenAI 兼容的模型网关（默认使用 magpie：`http://127.0.0.1:3425/v1`）。
 
 ## 快速开始
